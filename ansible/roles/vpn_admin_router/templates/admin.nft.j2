@@ -4,10 +4,9 @@ flush table inet xcpng_admin
 table inet xcpng_admin {
     chain input {
         type filter hook input priority filter; policy accept;
-{% if admin_vpn.client_enabled | default(true) | bool %}
-        iifname "wg-admin" ip saddr {{ admin_vpn.client_address }} ip protocol icmp counter accept
-        iifname "wg-admin" ip saddr {{ admin_vpn.client_address }} tcp dport 22 counter accept
-{% endif %}
+        # WireGuard only accepts each peer's own /32: the network covers active clients only.
+        iifname "wg-admin" ip saddr {{ admin_vpn_network }} ip protocol icmp counter accept
+        iifname "wg-admin" ip saddr {{ admin_vpn_network }} tcp dport 22 counter accept
         iifname "wg-admin" counter drop
     }
 }

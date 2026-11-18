@@ -6,7 +6,8 @@ See [inventory secrets with Vault](xoa.md#prepare-credentials).
 
 `ansible/playbooks/vpn.yml` deploys administration VPN access after the
 [initial infrastructure setup](setup.md). It configures the XCP-ng host, its existing router
-VM and, by default, the Ubuntu workstation running Ansible. An optional intersite
+VM, the keys and profiles of every declared client and, by default, the Ubuntu
+workstation running Ansible. An optional intersite
 tunnel joins a pair of existing site LANs. No DNS service or public XAPI
 restriction is introduced by this playbook.
 
@@ -36,13 +37,25 @@ Enable the VPN only on the first host being tested:
 admin_vpn:
   address: 10.91.1.1/24
   endpoint: 203.0.113.10
-  client_address: 10.91.1.10/32
+  clients:
+    alice:
+      address: 10.91.1.10/32
 ```
 
 Replace the endpoint with the host's public IPv4 address. Use a distinct
 administration subnet without overlapping existing workstation routes or the
-site LAN. The client gets private LAN access; VPN access does not grant XOA
-or SSH credentials. Multiple administrators are not implemented by this increment.
+site LAN. Clients get private LAN access; VPN access does not grant XOA
+or SSH credentials. See [Clients](#clients) to add or revoke people.
+
+Name the client used by the workstation running Ansible, for example in
+`private/group_vars/xcpng/vars.yml`:
+
+```yaml
+vpn_workstation_client: alice
+```
+
+Without this variable, the workstation is not configured; the infrastructure
+and every client profile still are.
 
 ## Run
 
@@ -52,9 +65,10 @@ From the repository root:
 ansible-playbook -i private/hosts.yml ansible/playbooks/vpn.yml --limit host01 --ask-become-pass
 ```
 
-In order, the playbook prepares the device key, configures UDP 51821 forwarding
-and a return route on Dom0, configures the router VPN and its firewall, exports
-the gateway public key, then activates the NetworkManager profile locally.
+In order, the playbook reconciles the client keys on the controller, configures
+UDP 51821 forwarding and a return route on Dom0, configures the router VPN with
+one peer per active client and its firewall, exports the gateway public key,
+activates the NetworkManager profile locally, then writes every client profile.
 It reuses the shared router firewall role; it does not redeploy the router or XOA.
 
 To configure only the infrastructure and skip all workstation installation,
@@ -64,24 +78,91 @@ key generation and profile activation:
 ansible-playbook -i private/hosts.yml ansible/playbooks/vpn.yml --limit host01 -e vpn_configure_workstation=false
 ```
 
-In that mode, provide the device public key in `private/wireguard/admin.pub`
-before execution. No device private key is needed on this controller.
-The gateway public key is still exported for later client configuration.
-`vpn_configure_workstation` defaults to `true`.
+In that mode, client keys are still generated on the controller when needed
+(`wireguard-tools` must then already be installed) and client profiles are
+still written. `vpn_configure_workstation` defaults to `true`.
 
-Check mode is available after the device public key has been prepared:
+Check mode is available once every active client has a public key:
 
 ```sh
 ansible-playbook -i private/hosts.yml ansible/playbooks/vpn.yml --limit host01 --check --ask-become-pass
 ```
 
-It does not generate keys. On a first run without a device key, use the normal
+It does not generate keys or profiles. After adding a client, use the normal
 command instead; key validation will otherwise fail before infrastructure changes.
+
+## Clients
+
+`admin_vpn.clients` is the only source of truth for who can connect. Each
+entry is a person or device with a lowercase name and its own /32 address in
+the administration network. Every run makes the gateway match it exactly:
+peers that are not listed are removed live, without interrupting the other
+clients. Only `address` and the optional `public_key` are accepted per entry.
+
+```yaml
+admin_vpn:
+  clients:
+    alice:
+      address: 10.91.1.10/32
+    bob:
+      address: 10.91.1.11/32
+      public_key: BOB_PUBLIC_KEY_GENERATED_ON_HIS_DEVICE=
+```
+
+### Add someone
+
+1. Add an entry with an unused address. Addresses and public keys must be
+   unique. Reusing the address of a removed client is safe: access is bound to
+   the key, but older logs will show the same address for both people.
+2. Choose who generates the key pair:
+   - by default, the controller generates it under
+     `private/wireguard/clients/INVENTORY_HOST/NAME.key`;
+   - with `public_key`, the person runs `wg genkey | tee priv | wg pubkey` on
+     their device and sends only the public key. No private key is stored
+     on the controller.
+3. Run the playbook (infrastructure only is enough):
+
+   ```sh
+   ansible-playbook -i private/hosts.yml ansible/playbooks/vpn.yml --limit host01 \
+     -e vpn_configure_workstation=false --ask-vault-pass
+   ```
+
+4. Send `private/wireguard/clients/INVENTORY_HOST/NAME.conf` through a private
+   channel. It is a `wg-quick` profile, also importable in the WireGuard apps
+   and with `nmcli connection import type wireguard file NAME.conf`. For a
+   client with `public_key`, the person replaces the `PrivateKey` placeholder
+   with their own key.
+
+The profile routes only the site LAN, the administration network and, with an
+intersite tunnel, the remote LAN. Internet traffic and DNS stay unchanged.
+
+### Revoke someone
+
+Remove the entry, then run the same command. The gateway drops the peer
+immediately and the controller deletes that client's key, public key and
+profile. Adding the client again later always creates a new key pair, so a
+leaked profile stays unusable; send the new profile.
+
+A revoked profile left on someone's device cannot connect anymore: the
+gateway no longer knows its key. Keep the inventory under version control to
+know who had access and when.
+
+To rotate a client's key without revoking it, delete its `.key` file (or
+change its `public_key`) and rerun the playbook.
+
+### Access model
+
+All active clients have the same access: the site LAN, SSH and HTTPS on
+the private host address, SSH to the router and, with an intersite tunnel,
+the remote LAN. Firewalls authorize the whole administration network: on
+`wg-admin`, WireGuard only accepts a packet whose source is the /32 of the
+peer that sent it, so only active clients can use these addresses. Limited
+per-client profiles are not implemented.
 
 ## Optional intersite connection
 
 Keep `admin_vpn` on the entry site only. To reach the second site through the
-same administrator profile, configure reciprocal `site_vpn` mappings on both
+same client profiles, configure reciprocal `site_vpn` mappings on both
 inventory hosts, for example:
 
 ```yaml
@@ -117,11 +198,11 @@ its normal Internet route and DNS stay unchanged. Pass
 
 The transport routes the two LANs without merging pools or moving VM interfaces.
 TCP and UDP traffic on all ports is allowed in both directions between the paired
-private LANs, including the hosts' private addresses. The existing administrator
+private LANs, including the hosts' private addresses. Active VPN clients
 can reach the remote LAN, and private ICMP diagnostics are allowed. Other new
 intersite flows are refused. Destination services must be listening and their own
 firewalls must allow the traffic. Routes and WireGuard AllowedIPs include the remote
-administrator's /32 where needed so replies return through the entry site.
+administration network where needed so replies return through the entry site.
 LAN and administrator addresses are not translated between sites.
 
 When the tunnel is down, private remote destinations are refused on the public
@@ -155,13 +236,15 @@ automatic failover are not provided here.
 
 ## Keys and profile
 
-The workstation key is stored as plaintext in `private/wireguard/admin.key`,
-mode `0600`, in a `0700` directory ignored by Git. Existing nonempty keys are
-preserved; absent or empty keys are generated with `wg genkey`, captured under
-`no_log`, and saved atomically by Ansible. `admin.pub` is derived from that key.
-Preserve this cache: replacing the private key changes the device identity.
+Client keys are stored as plaintext in
+`private/wireguard/clients/INVENTORY_HOST/NAME.key`, mode `0600`, in `0700`
+directories ignored by Git, next to `NAME.pub` and the generated `NAME.conf`.
+Existing nonempty keys are preserved; absent or empty keys are generated with
+`wg genkey` by a local script, so they never appear in Ansible output. The
+directory only holds files of active clients: other files are deleted on
+each run. Preserve it: replacing a private key changes the client identity.
 
-Activation also stores the private key in a root-owned `0600` NetworkManager
+For `vpn_workstation_client`, activation also stores the private key in a root-owned `0600` NetworkManager
 keyfile under `/etc/NetworkManager/system-connections/xa-....nmconnection`.
 Deleting the repository copy alone does not remove or revoke that profile.
 NetworkManager autoconnects it; only the site LAN and administration subnet are
@@ -189,21 +272,38 @@ On the router, inspect `sudo wg show wg-admin latest-handshakes` and
 `sudo nft list table inet xcpng_router`. Do not dump private key configuration.
 Repeat the same VPN playbook to verify zero changes.
 
+On the router, `sudo wg show wg-admin peers` must list exactly the active
+clients' public keys.
+
 Local syntax checks and mocked scenarios do not prove real connectivity.
 Reboot recovery and restoration after the last VM or toolstack stops remain
-unvalidated. Additional devices and limited administrator profiles are not
-implemented yet.
+unvalidated. Limited per-client profiles are not implemented yet.
 
 ## Revocation and rollback
 
-Set `admin_vpn.client_enabled: false`, then rerun `vpn.yml` through public SSH
-with `-e vpn_configure_workstation=false`. This removes the active gateway peer
-and its private forwarding/access exceptions. Removing the inventory mapping
-alone skips roles and does not uninstall existing resources.
+To revoke a client, see [Revoke someone](#revoke-someone). Run it through
+public SSH with `-e vpn_configure_workstation=false` when revoking the
+workstation's own client. Removing the whole `admin_vpn` mapping skips roles
+and does not uninstall existing resources.
 
-On the workstation, disable autoconnect for the corresponding profile with
+On a revoked workstation, disable autoconnect for the corresponding profile with
 `nmcli connection modify NAME connection.autoconnect no`, then
 `nmcli connection down NAME`. Do not rerun local activation for a revoked device.
+
+### Migrating from the single-device format
+
+The former `admin_vpn.client_address` / `client_enabled` keys are rejected.
+Replace them with a `clients` entry and move the existing key so the device
+keeps its identity:
+
+```sh
+install -d -m 0700 private/wireguard/clients/host01
+mv private/wireguard/admin.key private/wireguard/clients/host01/alice.key
+mv private/wireguard/admin.pub private/wireguard/clients/host01/alice.pub
+```
+
+The intersite tunnel now routes the whole remote administration network
+instead of a single /32; rerun the playbook on both sites.
 Full server uninstallation is not automated. Public SSH remains the recovery path.
 
 ## Sources

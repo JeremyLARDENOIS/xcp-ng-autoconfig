@@ -4,8 +4,6 @@
     that:
       - admin_vpn.address is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/24$')
       - admin_vpn.address | ansible.utils.ipv4 == admin_vpn.address
-      - admin_vpn.client_address is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32$')
-      - admin_vpn.client_address | ansible.utils.ipv4 == admin_vpn.client_address
       - router_address is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/24$')
       - router_address | ansible.utils.ipv4 == router_address
       - admin_vpn.endpoint is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
@@ -23,8 +21,8 @@
   ansible.builtin.assert:
     that:
       - vpn_network.network | ansible.utils.network_in_usable(admin_vpn.address.split('/')[0])
-      - vpn_network.network | ansible.utils.network_in_usable(admin_vpn.client_address.split('/')[0])
-      - admin_vpn.address.split('/')[0] != admin_vpn.client_address.split('/')[0]
+      - vpn_network.network | ansible.utils.network_in_usable(vpn_workstation_address.split('/')[0])
+      - admin_vpn.address.split('/')[0] != vpn_workstation_address.split('/')[0]
       - not (vpn_network.lan | ansible.utils.network_in_network(vpn_network.network))
       - not (vpn_network.network | ansible.utils.network_in_network(vpn_network.lan))
       - not (vpn_network.lan | ansible.utils.network_in_network(admin_vpn.endpoint))

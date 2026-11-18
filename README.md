@@ -71,11 +71,12 @@ be reported. Repeat for other inventory hosts after verifying the first result.
 
 See the [setup procedure](docs/setup.md) for verification and rollback.
 
-The separate [VPN playbook](docs/vpn.md) connects one Ubuntu NetworkManager
-workstation to the first site. It configures the VPN infrastructure and optionally
-the workstation; `setup.yml` remains the minimal infrastructure setup entry point.
+The separate [VPN playbook](docs/vpn.md) gives a list of named clients access to
+the first site, with per-client keys, generated profiles and revocation. It
+configures the VPN infrastructure and optionally this Ubuntu NetworkManager
+workstation; `setup.yml` remains the minimal infrastructure setup entry point.
 Reciprocal `site_vpn` settings optionally connect a pair of sites through their
-existing router VMs, using the same administrator profile on the workstation.
+existing router VMs, using the same client profiles.
 
 Once the private connections are available, the [XOA configuration playbook](docs/xoa.md)
 registers the inventory pools through their private addresses. It uses manually

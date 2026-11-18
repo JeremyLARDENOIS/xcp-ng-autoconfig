@@ -22,8 +22,9 @@
     vpn_sites_peer: "{{ hostvars[site_vpn.peer] }}"
     vpn_sites_local_lan: "{{ router_address | ansible.utils.ipaddr('network/prefix') }}"
     vpn_sites_remote_lan: "{{ hostvars[site_vpn.peer].router_address | ansible.utils.ipaddr('network/prefix') }}"
-    vpn_sites_local_admin: "{{ admin_vpn.client_address if admin_vpn is defined and admin_vpn.client_enabled | default(true) | bool else '' }}"
-    vpn_sites_remote_admin: "{{ hostvars[site_vpn.peer].admin_vpn.client_address if hostvars[site_vpn.peer].admin_vpn is defined and hostvars[site_vpn.peer].admin_vpn.client_enabled | default(true) | bool else '' }}"
+    # Whole administration networks: the gateways only accept active clients.
+    vpn_sites_local_admin: "{{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') if admin_vpn is defined else '' }}"
+    vpn_sites_remote_admin: "{{ hostvars[site_vpn.peer].admin_vpn.address | ansible.utils.ipaddr('network/prefix') if hostvars[site_vpn.peer].admin_vpn is defined else '' }}"
     vpn_sites_remote_xoa: "{{ hostvars[site_vpn.peer].xoa_address.split('/')[0] if hostvars[site_vpn.peer].xoa_address is defined else '' }}"
     router_bastion: "{{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }}:{{ ansible_port | default(22) }}"
 
@@ -63,3 +64,11 @@
       - not (item.1 | ansible.utils.network_in_network(item.0))
     fail_msg: An administration network overlaps a site LAN.
   loop: "{{ (([admin_vpn.address | ansible.utils.ipaddr('network/prefix')] if admin_vpn is defined else []) + ([vpn_sites_peer.admin_vpn.address | ansible.utils.ipaddr('network/prefix')] if vpn_sites_peer.admin_vpn is defined else [])) | product([vpn_sites_local_lan, vpn_sites_remote_lan]) | list }}"
+
+- name: Reject overlapping administration networks between the two sites
+  ansible.builtin.assert:
+    that:
+      - not (vpn_sites_local_admin | ansible.utils.network_in_network(vpn_sites_remote_admin))
+      - not (vpn_sites_remote_admin | ansible.utils.network_in_network(vpn_sites_local_admin))
+    fail_msg: Both sites define overlapping administration VPN networks.
+  when: vpn_sites_local_admin | length > 0 and vpn_sites_remote_admin | length > 0

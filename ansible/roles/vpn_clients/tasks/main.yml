@@ -1,0 +1,145 @@
+---
+# Reconcile administration VPN clients on the controller. The inventory mapping
+# admin_vpn.clients is the only source of truth: every active entry becomes a
+# gateway peer; removing an entry revokes it: it loses its peer and local files.
+- name: Require the client list instead of the former single device
+  ansible.builtin.assert:
+    that:
+      - admin_vpn.client_address is not defined
+      - admin_vpn.client_enabled is not defined
+      - admin_vpn.clients is defined
+      - admin_vpn.clients is mapping
+    fail_msg: >-
+      Replace admin_vpn.client_address/client_enabled with an admin_vpn.clients
+      mapping (see docs/vpn.md, "Clients").
+
+- name: Record the administration network and client directory
+  ansible.builtin.set_fact:
+    admin_vpn_network: "{{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') }}"
+    admin_vpn_clients_dir: "{{ playbook_dir }}/../../private/wireguard/clients/{{ inventory_hostname }}"
+
+- name: Validate each client entry
+  ansible.builtin.assert:
+    that:
+      - item.key is match('^[a-z0-9][a-z0-9-]{0,30}$')
+      - item.value is mapping
+      - item.value.address is defined
+      - item.value.address is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32$')
+      - item.value.address | ansible.utils.ipv4 == item.value.address
+      - admin_vpn_network | ansible.utils.network_in_usable(item.value.address.split('/')[0])
+      - item.value.address.split('/')[0] != admin_vpn.address.split('/')[0]
+      - item.value.public_key is not defined or item.value.public_key is match('^[A-Za-z0-9+/]{43}=$')
+      - item.value.keys() | difference(['address', 'public_key']) | length == 0
+    fail_msg: >-
+      Client names use lowercase letters, digits and dashes. Each address is a
+      usable /32 of {{ admin_vpn_network }} distinct from the gateway; an
+      optional public_key is a WireGuard key; no other field is accepted
+      (remove an entry to revoke it).
+  loop: "{{ admin_vpn.clients | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Reject duplicate client addresses and public keys
+  ansible.builtin.assert:
+    that:
+      - _addresses | length == _addresses | unique | length
+      - _keys | length == _keys | unique | length
+    fail_msg: Each client needs its own address and public key.
+  vars:
+    _addresses: "{{ admin_vpn.clients.values() | map(attribute='address') | list }}"
+    _keys: "{{ admin_vpn.clients.values() | selectattr('public_key', 'defined') | map(attribute='public_key') | list }}"
+
+- name: Select the active clients
+  ansible.builtin.set_fact:
+    admin_vpn_active: "{{ _clients | sort(attribute='key') }}"
+    admin_vpn_peers: []
+  vars:
+    _clients: "{{ admin_vpn.clients | dict2items }}"
+
+- name: Protect the client key directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0700'
+  loop:
+    - "{{ playbook_dir }}/../../private/wireguard"
+    - "{{ playbook_dir }}/../../private/wireguard/clients"
+    - "{{ admin_vpn_clients_dir }}"
+  when: not ansible_check_mode
+
+- name: Generate missing private keys and derive public keys
+  ansible.builtin.command:
+    argv:
+      - sh
+      - "{{ role_path }}/files/client-key.sh"
+      - "{{ admin_vpn_clients_dir }}"
+      - "{{ item.key }}"
+  loop: "{{ admin_vpn_active | rejectattr('value.public_key', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: admin_vpn_keygen
+  changed_when: "'CHANGED' in admin_vpn_keygen.stdout"
+  when: not ansible_check_mode
+
+- name: Store public keys supplied by the clients themselves
+  ansible.builtin.copy:
+    content: "{{ item.value.public_key }}\n"
+    dest: "{{ admin_vpn_clients_dir }}/{{ item.key }}.pub"
+    mode: '0600'
+  loop: "{{ admin_vpn_active | selectattr('value.public_key', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: not ansible_check_mode
+
+- name: List local client files
+  ansible.builtin.find:
+    paths: "{{ admin_vpn_clients_dir }}"
+    patterns: ['*.key', '*.pub', '*.conf']
+  register: admin_vpn_client_files
+  check_mode: false
+
+# Removed clients keep no usable material on the controller: a client added
+# again later always receives a new key pair. A client that supplied its
+# own public key never has a private key stored here.
+- name: Remove files of removed or self-keyed clients
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ admin_vpn_client_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  vars:
+    _name: "{{ (item.path | basename | splitext)[0] }}"
+    _ext: "{{ (item.path | basename | splitext)[1] }}"
+    _self_keyed: "{{ admin_vpn_active | selectattr('value.public_key', 'defined') | map(attribute='key') | list }}"
+  when: >-
+    _name not in (admin_vpn_active | map(attribute='key') | list)
+    or (_ext == '.key' and _name in _self_keyed)
+
+- name: Collect the gateway peers
+  ansible.builtin.set_fact:
+    admin_vpn_peers: >-
+      {{ admin_vpn_peers + [{
+           'name': item.key,
+           'address': item.value.address,
+           'public_key': item.value.public_key if item.value.public_key is defined
+             else lookup('ansible.builtin.file', admin_vpn_clients_dir ~ '/' ~ item.key ~ '.pub', errors='ignore') | default('', true) | trim
+         }] }}
+  loop: "{{ admin_vpn_active }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Validate the collected public keys
+  ansible.builtin.assert:
+    that: item.public_key is match('^[A-Za-z0-9+/]{43}=$')
+    fail_msg: "Missing or invalid public key for client {{ item.name }}; run once outside check mode."
+  loop: "{{ admin_vpn_peers }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Reject one public key shared by several active clients
+  ansible.builtin.assert:
+    that: _keys | length == _keys | unique | length
+    fail_msg: Two active clients use the same public key.
+  vars:
+    _keys: "{{ admin_vpn_peers | map(attribute='public_key') | list }}"

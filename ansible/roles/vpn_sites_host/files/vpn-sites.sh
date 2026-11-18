@@ -25,7 +25,7 @@ trap 'rm -rf "$work"' EXIT
 if [ -f "$routes_file" ]; then cat "$routes_file" > "$work/previous"; else : > "$work/previous"; fi
 printf '%s via %s dev private-net\n' "$remote_lan" "$router" > "$work/desired"
 if [ -n "$remote_admin" ]; then
-    printf '%s via %s dev private-net\n' "${remote_admin%/32}" "$router" >> "$work/desired"
+    printf '%s via %s dev private-net\n' "$remote_admin" "$router" >> "$work/desired"
 fi
 : > "$work/owned"
 

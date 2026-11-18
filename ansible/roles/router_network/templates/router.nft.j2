@@ -1,8 +1,8 @@
 {% if site_vpn is defined %}
 {% set vpn_sites_peer = hostvars[site_vpn.peer] %}
 {% set vpn_sites_remote_lan = vpn_sites_peer.router_address.rsplit('.', 1)[0] ~ '.0/' ~ vpn_sites_peer.router_address.split('/')[1] %}
-{% set vpn_sites_remote_admin = vpn_sites_peer.admin_vpn.client_address if vpn_sites_peer.admin_vpn is defined and vpn_sites_peer.admin_vpn.client_enabled | default(true) | bool else '' %}
-{% set vpn_sites_local_admin = admin_vpn.client_address if admin_vpn is defined and admin_vpn.client_enabled | default(true) | bool else '' %}
+{% set vpn_sites_remote_admin = vpn_sites_peer.admin_vpn.address | ansible.utils.ipaddr('network/prefix') if vpn_sites_peer.admin_vpn is defined else '' %}
+{% set vpn_sites_local_admin = admin_vpn.address | ansible.utils.ipaddr('network/prefix') if admin_vpn is defined else '' %}
 {% set vpn_sites_remote_xoa = vpn_sites_peer.xoa_address.split('/')[0] if vpn_sites_peer.xoa_address is defined else '' %}
 {% endif %}
 {% set subnet = router_address.rsplit('.', 1)[0] ~ '.0/' ~ router_address.split('/')[1] %}
@@ -57,10 +57,9 @@ table inet xcpng_router {
         oifname "wg-sites" counter drop
 {% endif %}
 {% if admin_vpn is defined %}
-{% if admin_vpn.client_enabled | default(true) | bool %}
-        iifname "wg-admin" oifname "eth0" ip saddr {{ admin_vpn.client_address }} ip daddr {{ subnet }} counter accept
-        iifname "eth0" oifname "wg-admin" ip saddr {{ subnet }} ip daddr {{ admin_vpn.client_address }} ct state established,related counter accept
-{% endif %}
+        # WireGuard only accepts each active client's own /32 on wg-admin.
+        iifname "wg-admin" oifname "eth0" ip saddr {{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') }} ip daddr {{ subnet }} counter accept
+        iifname "eth0" oifname "wg-admin" ip saddr {{ subnet }} ip daddr {{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') }} ct state established,related counter accept
         # Administration forwarding never falls through to generic state rules.
         iifname "wg-admin" counter drop
         oifname "wg-admin" counter drop

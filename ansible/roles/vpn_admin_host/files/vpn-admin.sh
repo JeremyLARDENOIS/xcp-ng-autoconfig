@@ -6,9 +6,7 @@ export PATH
 router=$1
 network=$2
 endpoint=$3
-client=$4
-host_address=$5
-enabled=$6
+host_address=$4
 uplink=$(ip -4 route show default | awk '{for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1)}')
 case "$uplink" in ''|*' '*|*'
 '*) echo 'Expected one IPv4 default interface' >&2; exit 1;; esac
@@ -36,11 +34,10 @@ reconcile_chain() {
 reconcile_chain nat XCPNG-ADMIN-DNAT "-A XCPNG-ADMIN-DNAT -d $endpoint/32 -i $uplink -p udp -m udp --dport 51821 -j DNAT --to-destination $router:51821"
 reconcile_chain filter XCPNG-ADMIN-FWD "-A XCPNG-ADMIN-FWD -d $router/32 -i $uplink -o private-net -p udp -m udp --dport 51821 -m conntrack --ctstate NEW,RELATED,ESTABLISHED -j ACCEPT
 -A XCPNG-ADMIN-FWD -s $router/32 -i private-net -o $uplink -p udp -m udp --sport 51821 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
-input_rules=''
-if [ "$enabled" = true ]; then
-    input_rules="-A XCPNG-ADMIN-IN -s $client -d $host_address/32 -i private-net -p tcp -m multiport --dports 22,443 -j ACCEPT
--A XCPNG-ADMIN-IN -s $client -d $host_address/32 -i private-net -p icmp -j ACCEPT"
-fi
+# The gateway only forwards sources of configured peers, so the whole
+# administration network covers exactly the active clients.
+input_rules="-A XCPNG-ADMIN-IN -s $network -d $host_address/32 -i private-net -p tcp -m multiport --dports 22,443 -j ACCEPT
+-A XCPNG-ADMIN-IN -s $network -d $host_address/32 -i private-net -p icmp -j ACCEPT"
 reconcile_chain filter XCPNG-ADMIN-IN "$input_rules"
 if ! iptables -C INPUT -i private-net -j XCPNG-ADMIN-IN 2>/dev/null; then
     iptables -I INPUT 1 -i private-net -j XCPNG-ADMIN-IN

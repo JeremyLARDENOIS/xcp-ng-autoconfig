@@ -6,7 +6,7 @@ interface-name={{ vpn_profile }}
 autoconnect=true
 
 [wireguard]
-private-key={{ lookup('ansible.builtin.file', playbook_dir ~ '/../../private/wireguard/admin.key') | trim }}
+private-key={{ lookup('ansible.builtin.file', vpn_workstation_key_file) | trim }}
 peer-routes=true
 
 [wireguard-peer.{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../private/wireguard/sites/' ~ inventory_hostname ~ '.pub') | trim }}]
@@ -16,7 +16,7 @@ persistent-keepalive=25
 
 [ipv4]
 method=manual
-address1={{ admin_vpn.client_address }}
+address1={{ vpn_workstation_address }}
 never-default=true
 ignore-auto-dns=true
 

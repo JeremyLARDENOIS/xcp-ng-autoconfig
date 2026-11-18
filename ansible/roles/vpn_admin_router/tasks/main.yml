@@ -1,13 +1,10 @@
 ---
-- name: Read the device public key from the controller
-  ansible.builtin.set_fact:
-    admin_vpn_device_public_key: "{{ lookup('file', playbook_dir ~ '/../../private/wireguard/admin.pub') | trim }}"
-
-- name: Validate the device public key
+- name: Require the reconciled client peers
   ansible.builtin.assert:
     that:
-      - admin_vpn_device_public_key is match('^[A-Za-z0-9+/]{43}=$')
-    fail_msg: Prepare the device WireGuard key on the workstation first.
+      - admin_vpn_peers is defined
+      - admin_vpn_network is defined
+    fail_msg: Reconcile the administration VPN clients before configuring the gateway.
 
 - name: Configure the administration VPN guest
   become: true
@@ -56,9 +53,9 @@
         {
           printf '[Interface]\nAddress = %s\nListenPort = 51821\nPrivateKey = ' {{ admin_vpn.address | quote }}
           cat /etc/wireguard/admin.key
-        {% if admin_vpn.client_enabled | default(true) | bool %}
-          printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n' {{ admin_vpn_device_public_key | quote }} {{ admin_vpn.client_address | quote }}
-        {% endif %}
+        {% for peer in admin_vpn_peers %}
+          printf '\n# %s\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n' {{ peer.name | quote }} {{ peer.public_key | quote }} {{ peer.address | quote }}
+        {% endfor %}
         } > "$candidate"
         if ! cmp -s "$candidate" /etc/wireguard/wg-admin.conf; then
           install -m 0600 "$candidate" /etc/wireguard/wg-admin.conf
@@ -128,9 +125,28 @@
       ansible.builtin.systemd_service:
         name: wg-quick@wg-admin.service
         enabled: true
-        state: "{{ 'restarted' if admin_vpn_gateway_config.changed else 'started' }}"
+        state: started
 
-    - name: Reconcile active peers including removed devices
+    # Peer changes apply live without interrupting other clients; interface
+    # settings (address, port) still need a restart.
+    - name: Restart the interface when its own settings changed
+      ansible.builtin.shell: |
+        set -eu
+        expected=$(sed -n 's/^Address = //p' /etc/wireguard/wg-admin.conf)
+        if ! ip -4 -o addr show dev wg-admin | grep -qF " $expected "; then
+          systemctl restart wg-quick@wg-admin.service
+          echo CHANGED
+        elif [ "$(wg show wg-admin listen-port)" != 51821 ]; then
+          systemctl restart wg-quick@wg-admin.service
+          echo CHANGED
+        fi
+      args:
+        executable: /bin/bash
+      register: admin_vpn_interface_restart
+      changed_when: "'CHANGED' in admin_vpn_interface_restart.stdout"
+      when: admin_vpn_gateway_config.changed
+
+    - name: Reconcile active peers including removed clients
       ansible.builtin.shell: |
         set -eu
         wg syncconf wg-admin <(wg-quick strip wg-admin)
