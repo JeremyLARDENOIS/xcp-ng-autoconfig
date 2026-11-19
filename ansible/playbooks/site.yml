@@ -1,0 +1,146 @@
+---
+# Converges each XCP-ng host to its inventory model: XCP-ng networks, the Dom0
+# uplink (fresh hosts only), the router guest, its LANs and firewall, XOA, the
+# administration VPN, the intersite tunnel and this workstation's VPN profile.
+# Tags: network, xoa, vpn, workstation.
+- name: Validate the site model
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [always]
+  roles:
+    - role: site_model
+
+- name: Prepare XCP-ng networks, the Dom0 uplink and the router VM
+  hosts: xcpng
+  gather_facts: false
+  strategy: linear
+  any_errors_fatal: true
+  tags: [network]
+  roles:
+    - role: xcp_networks
+    - role: host_gateway
+      when: site.mode == 'dom0'
+    - role: debian_template
+    - role: router_vm
+
+- name: Verify router bootstrap access
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [network]
+  vars: &router_connection
+    ansible_host: "{{ router_ip }}"
+    ansible_user: debian
+    ansible_port: 22
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_ssh_common_args: "{{ router_ssh_common_args }}"
+  roles:
+    - role: router_access
+
+# Runs on Dom0 and switches to the router guest for its in-guest tasks.
+- name: Attach and address the LAN interfaces
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [network]
+  roles:
+    - role: router_interfaces
+
+- name: Configure routing and the router firewall
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [network, vpn]
+  vars: *router_connection
+  roles:
+    - role: router_network
+
+- name: Deploy XOA on the hosts that declare it
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [xoa]
+  roles:
+    - role: xoa
+      when: site.xoa is not none
+
+- name: Install WireGuard tooling on this workstation
+  hosts: xcpng
+  connection: local
+  gather_facts: false
+  serial: 1
+  tags: [vpn, workstation]
+  vars:
+    # sudo-rs prompts are not recognized by the current Ansible sudo plugin.
+    ansible_become_exe: "{{ '/usr/bin/sudo.ws' if '/usr/bin/sudo.ws' is file else '/usr/bin/sudo' }}"
+  roles:
+    - role: vpn_device
+      when: site.admin is not none and vpn_workstation_client is defined and vpn_configure_workstation | default(true) | bool
+      ansible_connection: local
+      ansible_python_interpreter: /usr/bin/python3
+
+- name: Reconcile administration VPN clients and their keys on this controller
+  hosts: xcpng
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [vpn]
+  roles:
+    - role: vpn_clients
+      when: site.admin is not none
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+- name: Prepare the router WireGuard keys
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [vpn]
+  vars: *router_connection
+  roles:
+    - role: vpn_keys_restore
+      when: site.admin is not none or site.site is not none
+    - role: vpn_sites_keys
+      when: site.site is not none
+
+- name: Configure the VPN gateways after public key exchange
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [vpn]
+  vars: *router_connection
+  roles:
+    - role: vpn_sites_router
+      when: site.site is not none
+    - role: vpn_admin_router
+      when: site.admin is not none
+
+- name: Activate administration VPN access on this workstation
+  hosts: xcpng
+  connection: local
+  gather_facts: false
+  serial: 1
+  tags: [vpn, workstation]
+  vars:
+    ansible_become_exe: "{{ '/usr/bin/sudo.ws' if '/usr/bin/sudo.ws' is file else '/usr/bin/sudo' }}"
+  roles:
+    - role: vpn_workstation
+      when: site.admin is not none and vpn_workstation_client is defined and vpn_configure_workstation | default(true) | bool
+      ansible_connection: local
+      ansible_python_interpreter: /usr/bin/python3
+
+- name: Export a WireGuard profile for every active client
+  hosts: xcpng
+  connection: local
+  gather_facts: false
+  tags: [vpn]
+  tasks:
+    - name: Write the client profiles on this controller
+      ansible.builtin.include_role:
+        name: vpn_clients
+        tasks_from: export
+      when: site.admin is not none and not ansible_check_mode
+      vars:
+        ansible_connection: local
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"

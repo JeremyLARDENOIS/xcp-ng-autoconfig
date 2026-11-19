@@ -1,0 +1,71 @@
+---
+# Dom0 is the router's uplink only for a fresh host; with an existing routed
+# network this role is skipped entirely.
+- name: Install the gateway helper, its settings and its boot service
+  ansible.builtin.raw: |
+    set -eu
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    cat > "$work/script" <<'GATEWAY_SCRIPT'
+    {{ lookup('file', role_path ~ '/files/gateway.sh') }}
+    GATEWAY_SCRIPT
+    cat > "$work/config" <<'GATEWAY_CONFIG'
+    {{ lookup('template', 'gateway.conf.j2') }}
+    GATEWAY_CONFIG
+    cat > "$work/service" <<'GATEWAY_SERVICE'
+    [Unit]
+    Description=Router uplink on Dom0 (xcp-ng-autoconfig)
+    Requires=xapi.service
+    After=xapi.service iptables.service ip6tables.service
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/usr/local/sbin/xcpng-gateway /etc/xcpng-autoconfig/gateway.conf
+    TimeoutStartSec=180
+
+    [Install]
+    WantedBy=multi-user.target
+    GATEWAY_SERVICE
+    mkdir -p /etc/xcpng-autoconfig
+    install_if_changed() {
+        if ! cmp -s "$1" "$2"; then
+            install -m "$3" "$1" "$2"
+            echo CHANGED
+        fi
+    }
+    install_if_changed "$work/script" /usr/local/sbin/xcpng-gateway 0755
+    install_if_changed "$work/config" /etc/xcpng-autoconfig/gateway.conf 0600
+    install_if_changed "$work/service" /etc/systemd/system/xcpng-gateway.service 0644
+    systemctl daemon-reload
+    if ! systemctl is-enabled xcpng-gateway.service >/dev/null 2>&1; then
+        systemctl enable xcpng-gateway.service
+        echo CHANGED
+    fi
+  register: host_gateway_install
+  changed_when: "'CHANGED' in host_gateway_install.stdout"
+  when: not ansible_check_mode
+
+- name: Apply the transit address, NAT, routes and forwards
+  ansible.builtin.raw: /usr/local/sbin/xcpng-gateway /etc/xcpng-autoconfig/gateway.conf
+  register: host_gateway_apply
+  changed_when: "'CHANGED' in host_gateway_apply.stdout"
+  when: not ansible_check_mode
+
+- name: Read the Dom0 gateway state
+  ansible.builtin.raw: |
+    if ip link show dev xcpng-uplink >/dev/null 2>&1; then
+      ip -4 -br address show dev xcpng-uplink
+      ip -4 route show dev xcpng-uplink
+      iptables -S XCPNG-GW-FWD
+      iptables -t nat -S XCPNG-GW-NAT
+    else
+      echo 'xcpng-uplink is not active yet'
+    fi
+  register: host_gateway_status
+  changed_when: false
+  check_mode: false
+
+- name: Display the Dom0 gateway state
+  ansible.builtin.debug:
+    msg: "{{ host_gateway_status.stdout_lines }}"

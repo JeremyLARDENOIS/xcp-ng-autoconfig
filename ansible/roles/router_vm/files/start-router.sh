@@ -2,6 +2,7 @@ set -eu
 vm=$1
 sr=$2
 stage=$3
+mode=$4
 test "$(xe vm-param-get uuid="$vm" param-name=is-a-template)" = false
 cd "$stage"
 sha256sum --check seed.sha256
@@ -17,7 +18,7 @@ if [ -z "$imported" ]; then
     test "$(xe vm-param-get uuid="$vm" param-name=power-state)" = halted
     disk=$(xe vm-param-get uuid="$vm" param-name=other-config param-key=seed-vdi 2>/dev/null || true)
     if [ -z "$disk" ]; then
-        disk=$(xe vdi-create sr-uuid="$sr" name-label=router-v1-seed type=user virtual-size="$(stat -c %s seed.iso)")
+        disk=$(xe vdi-create sr-uuid="$sr" name-label=router-v2-seed type=user virtual-size="$(stat -c %s seed.iso)")
         xe vm-param-set uuid="$vm" other-config:seed-vdi="$disk"
         echo CHANGED
     fi
@@ -50,5 +51,7 @@ case "$state" in
  running) :;;
  *) echo "Unexpected router power state: $state" >&2; exit 1;;
 esac
-# Starting the first VM may cause XAPI to reconfigure the bridge.
-systemctl restart xcpng-private-net.service
+# Starting the first VM may cause XAPI to reconfigure the transit bridge.
+if [ "$mode" = dom0 ]; then
+    systemctl restart xcpng-gateway.service
+fi

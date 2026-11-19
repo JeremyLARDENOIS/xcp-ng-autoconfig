@@ -1,0 +1,167 @@
+---
+# Runs against Dom0; the router blocks reach the guest through router_ip.
+# Order: drop/create VIFs (unplugged), write the guest configuration, plug,
+# name and address the interfaces, then destroy LAN networks left unused.
+- name: Reconcile the router interfaces on Dom0
+  ansible.builtin.raw: |
+    set -- {% for lan in site.lans %}{{ lan.name | quote }} {% endfor %}
+
+    {{ lookup('file', role_path ~ '/files/vifs.sh') }}
+  register: router_interfaces_vifs
+  changed_when: "'CHANGED' in router_interfaces_vifs.stdout"
+  when: not ansible_check_mode
+
+- name: Start from an empty interface list
+  ansible.builtin.set_fact:
+    router_interfaces_lans: []
+
+- name: Record each LAN interface identity
+  ansible.builtin.set_fact:
+    router_interfaces_lans: >-
+      {{ router_interfaces_lans + [lan | combine({
+           'mac': _line[2] | lower, 'vif': _line[3]})] }}
+  loop: "{{ site.lans }}"
+  loop_control:
+    loop_var: lan
+    label: "{{ lan.name }}"
+  vars:
+    _line: >-
+      {{ (router_interfaces_vifs.stdout_lines
+          | select('match', '^LAN ' ~ lan.name ~ ' ') | first).split() }}
+  when: not ansible_check_mode
+
+- name: Wait for the router after removing interfaces
+  ansible.builtin.wait_for_connection:
+    delay: 10
+    timeout: 300
+    connect_timeout: 10
+  vars:
+    ansible_host: "{{ router_ip }}"
+    ansible_user: debian
+    ansible_port: 22
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_ssh_common_args: "{{ router_ssh_common_args }}"
+  when:
+    - not ansible_check_mode
+    - "'REBOOTED' in router_interfaces_vifs.stdout"
+
+- name: Configure the LAN interfaces in the router guest
+  when: not ansible_check_mode
+  become: true
+  vars:
+    ansible_host: "{{ router_ip }}"
+    ansible_user: debian
+    ansible_port: 22
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_ssh_common_args: "{{ router_ssh_common_args }}"
+  block:
+    - name: Name each LAN interface after its MAC address
+      ansible.builtin.template:
+        src: lan.link.j2
+        dest: "/etc/systemd/network/20-xcpng-{{ item.ifname }}.link"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ router_interfaces_lans }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: router_interfaces_links
+
+    - name: Address each LAN interface
+      ansible.builtin.template:
+        src: lan.network.j2
+        dest: "/etc/systemd/network/20-xcpng-{{ item.ifname }}.network"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ router_interfaces_lans }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: router_interfaces_networks
+
+    - name: List the project LAN files
+      ansible.builtin.find:
+        paths: /etc/systemd/network
+        patterns: ['20-xcpng-lan-*.link', '20-xcpng-lan-*.network']
+      register: router_interfaces_files
+
+    - name: Remove the files of dropped LANs
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ router_interfaces_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      vars:
+        _wanted: >-
+          {{ router_interfaces_lans | map(attribute='ifname')
+             | map('regex_replace', '^', '20-xcpng-') | list }}
+      when: (item.path | basename | splitext)[0] not in _wanted
+      register: router_interfaces_pruned
+
+# Without a guest agent, XAPI may refuse hot-plug: the router then reboots
+# cleanly once and attaches every interface at boot.
+- name: Plug the LAN interfaces into the running router
+  ansible.builtin.raw: |
+    set -eu
+    vm=$(xe vm-list name-label=router-v2 is-a-template=false is-control-domain=false --minimal)
+    case "$vm" in ''|*,*) echo 'Expected one router-v2 VM' >&2; exit 1;; esac
+    reboot=false
+    for vif in {% for lan in router_interfaces_lans %}{{ lan.vif | quote }} {% endfor %}; do
+        if [ "$(xe vif-param-get uuid="$vif" param-name=currently-attached)" != true ]; then
+            if xe vif-param-get uuid="$vif" param-name=allowed-operations | grep -qw plug; then
+                xe vif-plug uuid="$vif"
+                echo CHANGED
+            else
+                reboot=true
+            fi
+        fi
+    done
+    if [ "$reboot" = true ]; then
+        xe vm-reboot uuid="$vm"
+        echo REBOOTED
+    fi
+  register: router_interfaces_plug
+  changed_when: "'CHANGED' in router_interfaces_plug.stdout or 'REBOOTED' in router_interfaces_plug.stdout"
+  when: not ansible_check_mode
+
+- name: Wait for the router after a restart
+  ansible.builtin.wait_for_connection:
+    delay: 10
+    timeout: 300
+    connect_timeout: 10
+  vars:
+    ansible_host: "{{ router_ip }}"
+    ansible_user: debian
+    ansible_port: 22
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_ssh_common_args: "{{ router_ssh_common_args }}"
+  when:
+    - not ansible_check_mode
+    - "'REBOOTED' in router_interfaces_plug.stdout"
+
+- name: Name and address the LAN interfaces
+  ansible.builtin.script:
+    cmd: >-
+      activate-lans.sh
+      {{ '1' if router_interfaces_links.changed or router_interfaces_networks.changed or router_interfaces_pruned.changed else '0' }}
+      {% for lan in router_interfaces_lans %}{{ (lan.name ~ '=' ~ lan.mac ~ '=' ~ lan.address) | quote }} {% endfor %}
+  become: true
+  vars:
+    ansible_host: "{{ router_ip }}"
+    ansible_user: debian
+    ansible_port: 22
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_ssh_common_args: "{{ router_ssh_common_args }}"
+  register: router_interfaces_activate
+  changed_when: "'CHANGED' in router_interfaces_activate.stdout"
+  when: not ansible_check_mode
+
+- name: Destroy LAN networks removed from the inventory
+  ansible.builtin.raw: |
+    set -- {% for lan in site.lans %}{{ lan.name | quote }} {% endfor %}
+
+    {{ lookup('file', role_path ~ '/files/prune-networks.sh') }}
+  register: router_interfaces_prune
+  changed_when: "'CHANGED' in router_interfaces_prune.stdout"
+  when: not ansible_check_mode

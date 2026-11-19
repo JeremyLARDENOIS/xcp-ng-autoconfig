@@ -1,9 +1,11 @@
 ---
+# The intersite transport: wg-sites on the router. Its firewall rules are
+# part of the router firewall (router_network), built from the site model.
 - name: Require both public keys before configuring either peer
   ansible.builtin.assert:
     that:
       - vpn_sites_public_key is match('^[A-Za-z0-9+/]{43}=$')
-      - hostvars[site_vpn.peer].vpn_sites_public_key is match('^[A-Za-z0-9+/]{43}=$')
+      - hostvars[site.site.peer].vpn_sites_public_key is match('^[A-Za-z0-9+/]{43}=$')
   when: not ansible_check_mode
 
 - name: Configure the intersite transport
@@ -37,35 +39,6 @@
       changed_when: "'CHANGED' in vpn_sites_config.stdout"
       no_log: true
 
-    - name: Write the intersite interface input rules
-      ansible.builtin.template:
-        src: sites.nft.j2
-        dest: /etc/xcpng-sites.nft
-        owner: root
-        group: root
-        mode: '0600'
-        validate: /usr/sbin/nft --check --file %s
-      register: vpn_sites_input
-
-    - name: Install the intersite input firewall service
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/xcpng-sites-firewall.service
-        owner: root
-        group: root
-        mode: '0644'
-        content: |
-          [Unit]
-          Description=Intersite VPN input firewall
-          After=nftables.service xcpng-router-firewall.service
-          Before=wg-quick@wg-sites.service
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          ExecStart=/usr/sbin/nft --file /etc/xcpng-sites.nft
-          [Install]
-          WantedBy=multi-user.target
-      register: vpn_sites_firewall_service
-
     - name: Prepare the persistent VPN dependency
       ansible.builtin.file:
         path: /etc/systemd/system/wg-quick@wg-sites.service.d
@@ -74,7 +47,7 @@
         group: root
         mode: '0755'
 
-    - name: Require both firewalls before starting the transport
+    - name: Start the transport only after the router firewall
       ansible.builtin.copy:
         dest: /etc/systemd/system/wg-quick@wg-sites.service.d/firewall.conf
         owner: root
@@ -82,26 +55,14 @@
         mode: '0644'
         content: |
           [Unit]
-          Requires=xcpng-router-firewall.service xcpng-sites-firewall.service
-          After=xcpng-router-firewall.service xcpng-sites-firewall.service
+          Requires=xcpng-router-firewall.service
+          After=xcpng-router-firewall.service
       register: vpn_sites_dependency
 
-    - name: Apply the input firewall before enabling WireGuard
-      ansible.builtin.systemd_service:
-        name: xcpng-sites-firewall.service
-        daemon_reload: "{{ vpn_sites_firewall_service.changed or vpn_sites_dependency.changed }}"
-        enabled: true
-        state: "{{ 'restarted' if vpn_sites_input.changed or vpn_sites_firewall_service.changed else 'started' }}"
-
+    # Address and AllowedIPs routes are set up by wg-quick: restart on change.
     - name: Enable the persistent intersite interface
       ansible.builtin.systemd_service:
         name: wg-quick@wg-sites.service
+        daemon_reload: "{{ vpn_sites_dependency.changed }}"
         enabled: true
         state: "{{ 'restarted' if vpn_sites_config.changed else 'started' }}"
-
-    - name: Reconcile the active peer
-      ansible.builtin.shell: wg syncconf wg-sites <(wg-quick strip wg-sites)
-      args:
-        executable: /bin/bash
-      changed_when: false
-      no_log: true

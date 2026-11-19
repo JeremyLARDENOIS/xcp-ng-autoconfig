@@ -1,0 +1,6 @@
+# Managed by Ansible (router_interfaces): stable name for the {{ item.name }} LAN.
+[Match]
+MACAddress={{ item.mac }}
+
+[Link]
+Name={{ item.ifname }}

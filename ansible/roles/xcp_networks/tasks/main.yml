@@ -1,0 +1,21 @@
+---
+- name: Check the uplink and LAN networks without changing them
+  ansible.builtin.raw: |
+    set -eu
+    uplink=$(xe network-list name-label={{ site.uplink.xcp_label | quote }} --minimal)
+    case "$uplink" in *,*) echo 'Several uplink networks' >&2; exit 1;; esac
+    {% if site.mode != 'dom0' %}
+    test -n "$uplink" || { echo 'Uplink network {{ site.uplink.xcp_label }} does not exist' >&2; exit 1; }
+    {% endif %}
+    test "$(xe host-list --minimal | tr ',' '\n' | wc -l)" = 1 || { echo 'Expected a single-host pool' >&2; exit 1; }
+  changed_when: false
+  check_mode: false
+
+- name: Create the internal networks
+  ansible.builtin.raw: |
+    set -- {{ site.mode | quote }} {{ site.uplink.xcp_label | quote }} {% for lan in site.lans %}{{ lan.xcp_label | quote }} {% endfor %}
+
+    {{ lookup('file', role_path ~ '/files/networks.sh') }}
+  register: xcp_networks_result
+  changed_when: "'CHANGED' in xcp_networks_result.stdout"
+  when: not ansible_check_mode

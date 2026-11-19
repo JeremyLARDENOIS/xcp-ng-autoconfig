@@ -1,83 +1,36 @@
-{% if site_vpn is defined %}
-{% set vpn_sites_peer = hostvars[site_vpn.peer] %}
-{% set vpn_sites_remote_lan = vpn_sites_peer.router_address.rsplit('.', 1)[0] ~ '.0/' ~ vpn_sites_peer.router_address.split('/')[1] %}
-{% set vpn_sites_remote_admin = vpn_sites_peer.admin_vpn.address | ansible.utils.ipaddr('network/prefix') if vpn_sites_peer.admin_vpn is defined else '' %}
-{% set vpn_sites_local_admin = admin_vpn.address | ansible.utils.ipaddr('network/prefix') if admin_vpn is defined else '' %}
-{% set vpn_sites_remote_xoa = vpn_sites_peer.xoa_address.split('/')[0] if vpn_sites_peer.xoa_address is defined else '' %}
-{% endif %}
-{% set subnet = router_address.rsplit('.', 1)[0] ~ '.0/' ~ router_address.split('/')[1] %}
-# Reload only the project table, preserving other firewall tables.
+# Managed by Ansible (router_network). The rules come from the site model
+# (site_model/files/model.py). Reload only the project table, preserving any
+# other firewall table.
 add table inet xcpng_router
 flush table inet xcpng_router
 table inet xcpng_router {
-{% if site_vpn is defined %}
-    chain output {
-        type filter hook output priority filter; policy accept;
-        # Locally generated diagnostics must not leak through the default route.
-        oifname "eth0" ip daddr {{ vpn_sites_remote_lan }} counter drop
-{% if vpn_sites_remote_admin %}
-        oifname "eth0" ip daddr {{ vpn_sites_remote_admin }} counter drop
-{% endif %}
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iif "lo" accept
+        ct state invalid counter drop
+        ct state established,related accept
+        meta nfproto ipv4 ip protocol icmp accept
+{% for rule in site.router_firewall.input %}
+        {{ rule }}
+{% endfor %}
+        counter
     }
-{% endif %}
+
     chain forward {
         type filter hook forward priority filter; policy drop;
         ct state invalid counter drop
-{% if site_vpn is defined %}
-        # Never send private remote traffic through the public default route.
-        oifname "eth0" ip daddr {{ vpn_sites_remote_lan }} counter drop
-{% if vpn_sites_remote_admin %}
-        oifname "eth0" ip daddr {{ vpn_sites_remote_admin }} counter drop
-{% endif %}
-{% if vpn_sites_local_admin %}
-        iifname "wg-admin" oifname "wg-sites" ip saddr {{ vpn_sites_local_admin }} ip daddr {{ vpn_sites_remote_lan }} counter accept
-        iifname "wg-sites" oifname "wg-admin" ip saddr {{ vpn_sites_remote_lan }} ip daddr {{ vpn_sites_local_admin }} ct state established,related counter accept
-{% endif %}
-{% if vpn_sites_remote_admin %}
-        iifname "wg-sites" oifname "eth0" ip saddr {{ vpn_sites_remote_admin }} ip daddr {{ subnet }} counter accept
-        iifname "eth0" oifname "wg-sites" ip saddr {{ subnet }} ip daddr {{ vpn_sites_remote_admin }} ct state established,related counter accept
-{% endif %}
-{% if xoa_address is defined %}
-        iifname "eth0" oifname "wg-sites" ip saddr {{ xoa_address.split('/')[0] }} ip daddr {{ vpn_sites_peer.bootstrap_host_address.split('/')[0] }} tcp dport 443 counter accept
-        iifname "wg-sites" oifname "eth0" ip saddr {{ vpn_sites_peer.bootstrap_host_address.split('/')[0] }} ip daddr {{ xoa_address.split('/')[0] }} ct state established,related counter accept
-{% endif %}
-{% if vpn_sites_remote_xoa %}
-        iifname "wg-sites" oifname "eth0" ip saddr {{ vpn_sites_remote_xoa }} ip daddr {{ bootstrap_host_address.split('/')[0] }} tcp dport 443 counter accept
-        iifname "eth0" oifname "wg-sites" ip saddr {{ bootstrap_host_address.split('/')[0] }} ip daddr {{ vpn_sites_remote_xoa }} ct state established,related counter accept
-{% endif %}
-        # Allow TCP and UDP in either direction between the paired private LANs.
-        iifname "eth0" oifname "wg-sites" ip saddr {{ subnet }} ip daddr {{ vpn_sites_remote_lan }} ip protocol tcp counter accept
-        iifname "wg-sites" oifname "eth0" ip saddr {{ vpn_sites_remote_lan }} ip daddr {{ subnet }} ip protocol tcp counter accept
-        iifname "eth0" oifname "wg-sites" ip saddr {{ subnet }} ip daddr {{ vpn_sites_remote_lan }} ip protocol udp counter accept
-        iifname "wg-sites" oifname "eth0" ip saddr {{ vpn_sites_remote_lan }} ip daddr {{ subnet }} ip protocol udp counter accept
-        iifname "eth0" oifname "wg-sites" ip saddr {{ subnet }} ip daddr {{ vpn_sites_remote_lan }} ip protocol icmp counter accept
-        iifname "wg-sites" oifname "eth0" ip saddr {{ vpn_sites_remote_lan }} ip daddr {{ subnet }} ip protocol icmp counter accept
-        # Unknown tunnel traffic must not reach the generic established rule.
-        iifname "wg-sites" counter drop
-        oifname "wg-sites" counter drop
-{% endif %}
-{% if admin_vpn is defined %}
-        # WireGuard only accepts each active client's own /32 on wg-admin.
-        iifname "wg-admin" oifname "eth0" ip saddr {{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') }} ip daddr {{ subnet }} counter accept
-        iifname "eth0" oifname "wg-admin" ip saddr {{ subnet }} ip daddr {{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') }} ct state established,related counter accept
-        # Administration forwarding never falls through to generic state rules.
-        iifname "wg-admin" counter drop
-        oifname "wg-admin" counter drop
-{% endif %}
-        meta nfproto ipv4 ct state established,related counter accept
-        iifname "eth0" oifname "eth0" ip saddr {{ subnet }} ip daddr != {{ subnet }} ct state new counter accept
+{% for rule in site.router_firewall.forward %}
+        {{ rule }}
+{% endfor %}
+        counter
     }
+{% if site.router_firewall.nat %}
+
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-{% if site_vpn is defined %}
-        ip daddr {{ vpn_sites_remote_lan }} counter return
-{% if vpn_sites_remote_admin %}
-        ip daddr {{ vpn_sites_remote_admin }} counter return
-{% endif %}
-{% endif %}
-{% if admin_vpn is defined %}
-        ip daddr {{ admin_vpn.address.rsplit('.', 1)[0] ~ '.0/24' }} counter return
-{% endif %}
-        oifname "eth0" ip saddr {{ subnet }} ip daddr != {{ subnet }} counter masquerade
+{% for rule in site.router_firewall.nat %}
+        {{ rule }}
+{% endfor %}
     }
+{% endif %}
 }

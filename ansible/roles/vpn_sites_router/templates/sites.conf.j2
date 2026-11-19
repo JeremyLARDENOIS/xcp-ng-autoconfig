@@ -1,9 +1,8 @@
-Address = {{ site_vpn.address }}
+Address = {{ site.site.address }}
 ListenPort = 51820
 
 [Peer]
-PublicKey = {{ hostvars[site_vpn.peer].vpn_sites_public_key }}
-Endpoint = {{ vpn_sites_peer.site_vpn.endpoint }}:51820
-AllowedIPs = {{ vpn_sites_peer.site_vpn.address.split('/')[0] }}/32, {{ vpn_sites_remote_lan }}{% if vpn_sites_remote_admin %}, {{ vpn_sites_remote_admin }}{% endif %}
-
+PublicKey = {{ hostvars[site.site.peer].vpn_sites_public_key }}
+Endpoint = {{ site.site.peer_endpoint }}:51820
+AllowedIPs = {{ site.site.allowed_ips | join(', ') }}
 PersistentKeepalive = 25

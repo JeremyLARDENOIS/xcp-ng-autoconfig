@@ -1,12 +1,8 @@
 ---
-- name: Validate XOA addressing
+- name: Require the validated site model
   ansible.builtin.assert:
-    that:
-      - xoa_address is match('^10\.[0-9]+\.[0-9]+\.[0-9]+/24$')
-      - xoa_address.rsplit('.', 1)[0] == router_address.rsplit('.', 1)[0]
-      - xoa_address != router_address
-      - xoa_address != bootstrap_host_address
-    fail_msg: Set xoa_address to an unused address in the router private /24 subnet.
+    that: site.xoa is not none
+    fail_msg: Run the site_model role first and declare xoa on this host.
 
 - name: Locate the existing project appliance
   ansible.builtin.raw: |
@@ -73,7 +69,7 @@
 
     - name: Import, configure and start the project appliance
       ansible.builtin.raw: |
-        set -- {{ template_sr_uuid | quote }} {{ xoa_address.split('/')[0] | quote }} {{ router_address.split('/')[0] | quote }} {{ router_dns_servers[0] | quote }}
+        set -- {{ template_sr_uuid | quote }} {{ site.xoa.address | quote }} {{ site.xoa.netmask | quote }} {{ site.xoa.gateway | quote }} {{ site.dns[0] | quote }} {{ site.xoa.xcp_label | quote }}
         {{ lookup('file', role_path ~ '/files/deploy-xoa.sh') }}
       register: xoa_deployment
       changed_when: "'CHANGED' in xoa_deployment.stdout"
@@ -82,13 +78,16 @@
       ansible.builtin.raw: |
         set -eu
         attempt=0
-        until curl --silent --insecure --fail --connect-timeout 5 --max-time 10 https://{{ xoa_address.split('/')[0] }}/ -o /dev/null; do
+        until curl --silent --insecure --fail --connect-timeout 5 --max-time 10 https://{{ site.xoa.ip }}/ -o /dev/null; do
           attempt=$((attempt+1))
           test "$attempt" -lt 30
           sleep 5
         done
       changed_when: false
+      # Dom0 only reaches the LANs when it is the router uplink.
+      when: site.mode == 'dom0'
 
     - name: Display the private access command
       ansible.builtin.debug:
-        msg: "ssh -N -L 8443:{{ xoa_address.split('/')[0] }}:443 -p {{ ansible_port | default(22) }} {{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }} — open https://localhost:8443"
+        msg: "ssh -N -L 8443:{{ site.xoa.ip }}:443 -p {{ ansible_port | default(22) }} {{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }} — open https://localhost:8443"
+      when: site.mode == 'dom0'

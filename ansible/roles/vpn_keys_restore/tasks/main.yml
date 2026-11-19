@@ -1,0 +1,60 @@
+---
+# Restores the router WireGuard keys from private/backups/HOST-wg.tar, so a
+# redeployed router keeps its identity: client profiles and the intersite peer
+# stay valid. Keys already present on the router are never overwritten.
+- name: Look for a key backup of this host
+  ansible.builtin.stat:
+    path: "{{ playbook_dir }}/../../private/backups/{{ inventory_hostname }}-wg.tar"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  register: vpn_keys_backup
+
+- name: List the keys in the backup
+  ansible.builtin.command:
+    argv: [tar, -tf, "{{ vpn_keys_backup.stat.path }}"]
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  register: vpn_keys_archived
+  changed_when: false
+  check_mode: false
+  when: vpn_keys_backup.stat.exists
+
+- name: Restore missing keys from the backup
+  become: true
+  when:
+    - vpn_keys_backup.stat.exists
+    - not ansible_check_mode
+  block:
+    - name: Protect the WireGuard directory
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: List the keys already on the router
+      ansible.builtin.find:
+        paths: /etc/wireguard
+        patterns: ['admin.key', 'sites.key']
+      register: vpn_keys_present
+
+    - name: Extract only the missing keys
+      ansible.builtin.unarchive:
+        src: "{{ vpn_keys_backup.stat.path }}"
+        dest: /etc/wireguard
+        owner: root
+        group: root
+        mode: '0600'
+        include: "{{ _missing }}"
+      vars:
+        _missing: >-
+          {{ vpn_keys_archived.stdout_lines | map('regex_replace', '^\\./', '')
+             | intersect(['admin.key', 'sites.key'])
+             | difference(vpn_keys_present.files | map(attribute='path') | map('basename')) }}
+      when: _missing | length > 0
+      no_log: true

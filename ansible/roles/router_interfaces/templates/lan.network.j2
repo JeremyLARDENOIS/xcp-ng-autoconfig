@@ -1,0 +1,12 @@
+# Managed by Ansible (router_interfaces): router address on the {{ item.name }} LAN.
+[Match]
+Name={{ item.ifname }}
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address={{ item.address }}
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no

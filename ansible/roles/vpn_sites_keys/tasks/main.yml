@@ -1,4 +1,10 @@
 ---
+# Both members must be selected: each gateway needs the other's public key.
+- name: Require both members of the intersite pair in this run
+  ansible.builtin.assert:
+    that: site.site.peer in ansible_play_hosts_all
+    fail_msg: Select both {{ inventory_hostname }} and {{ site.site.peer }} (no --limit to a single member).
+
 - name: Read the guest routing table before creating the transport
   ansible.builtin.command: ip -j -4 route show table all
   register: vpn_sites_guest_routes
@@ -8,8 +14,8 @@
 - name: Reject an intersite subnet already routed through another interface
   ansible.builtin.assert:
     that:
-      - not (site_vpn.address | ansible.utils.ipaddr('network/prefix') | ansible.utils.network_in_network(item.dst))
-      - not (item.dst | ansible.utils.network_in_network(site_vpn.address | ansible.utils.ipaddr('network/prefix')))
+      - not (site.site.cidr | ansible.utils.network_in_network(item.dst))
+      - not (item.dst | ansible.utils.network_in_network(site.site.cidr))
     fail_msg: "Intersite subnet overlaps existing guest route {{ item.dst }}."
   loop: "{{ vpn_sites_guest_routes.stdout | from_json }}"
   loop_control:

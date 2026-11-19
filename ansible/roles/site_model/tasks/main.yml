@@ -1,0 +1,53 @@
+---
+# Validate the inventory once and derive every value the other roles use, so
+# addressing and access rules live in a single, testable place (model.py).
+- name: Reject settings of the single-network layout
+  ansible.builtin.assert:
+    that:
+      - bootstrap_host_address is not defined
+      - router_address is not defined
+      - xoa_address is not defined
+      - https_forward_address is not defined
+    fail_msg: >-
+      bootstrap_host_address, router_address, xoa_address and
+      https_forward_address were replaced by the router mapping, xoa and
+      https_forward (see ansible/inventory/hosts.example.yml).
+
+- name: Validate the site model on the controller
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ role_path }}/files/model.py"
+      - "{{ {'local': _local, 'peer': _peer} | to_json }}"
+  delegate_to: localhost
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    _fields: [router, https_forward, xoa, admin_vpn, site_vpn]
+    _local: >-
+      {{ dict(_fields | zip(_fields | map('extract', hostvars[inventory_hostname]) | map('default', none)))
+         | combine({'host': inventory_hostname, 'dns': router_dns_servers | default(none)}) }}
+    _peer_name: "{{ (site_vpn | default({})).get('peer', '') }}"
+    _peer: >-
+      {{ (dict(_fields | zip(_fields | map('extract', hostvars[_peer_name]) | map('default', none)))
+          | combine({'host': _peer_name, 'dns': hostvars[_peer_name].router_dns_servers | default(none)}))
+         if _peer_name in hostvars and _peer_name != inventory_hostname else none }}
+  register: site_model_result
+  changed_when: false
+  check_mode: false
+
+- name: Record the derived site model
+  ansible.builtin.set_fact:
+    site: "{{ site_model_result.stdout | from_json }}"
+
+# Set before any play overrides ansible_host to reach the router guest.
+- name: Record how to reach the router guest
+  ansible.builtin.set_fact:
+    router_ip: "{{ site.router_ip }}"
+    router_bastion: >-
+      {{ (ansible_user | default('root')) ~ '@' ~ (ansible_host | default(inventory_hostname)) ~ ':' ~ (ansible_port | default(22))
+         if site.mode == 'dom0' else site.bastion }}
+
+- name: Record the router SSH options
+  ansible.builtin.set_fact:
+    router_ssh_common_args: >-
+      {{ ('-o ProxyJump=' ~ (router_bastion | quote) ~ ' ') if router_bastion else '' }}-o StrictHostKeyChecking=accept-new

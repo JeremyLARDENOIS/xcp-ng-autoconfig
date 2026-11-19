@@ -1,37 +1,11 @@
 ---
-- name: Require explicit IPv4 addresses and supported prefixes
+# Addressing is validated by the site model; only conflicts with this
+# workstation's own routes and connections remain to be checked here.
+- name: Reject an endpoint inside the VPN destinations
   ansible.builtin.assert:
-    that:
-      - admin_vpn.address is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/24$')
-      - admin_vpn.address | ansible.utils.ipv4 == admin_vpn.address
-      - router_address is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/24$')
-      - router_address | ansible.utils.ipv4 == router_address
-      - admin_vpn.endpoint is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
-      - admin_vpn.endpoint | ansible.utils.ipv4 | ansible.utils.ipaddr('public') == admin_vpn.endpoint
-    fail_msg: Use private /24 networks, a device /32 and an explicit public IPv4 endpoint.
-
-- name: Derive the VPN destination networks
-  ansible.builtin.set_fact:
-    vpn_network:
-      lan: "{{ router_address | ansible.utils.ipaddr('network/prefix') }}"
-      network: "{{ admin_vpn.address | ansible.utils.ipaddr('network/prefix') }}"
-      remote_lan: "{{ vpn_sites_remote_lan | default('') }}"
-
-- name: Reject reserved addresses and overlapping VPN destinations
-  ansible.builtin.assert:
-    that:
-      - vpn_network.network | ansible.utils.network_in_usable(admin_vpn.address.split('/')[0])
-      - vpn_network.network | ansible.utils.network_in_usable(vpn_workstation_address.split('/')[0])
-      - admin_vpn.address.split('/')[0] != vpn_workstation_address.split('/')[0]
-      - not (vpn_network.lan | ansible.utils.network_in_network(vpn_network.network))
-      - not (vpn_network.network | ansible.utils.network_in_network(vpn_network.lan))
-      - not (vpn_network.lan | ansible.utils.network_in_network(admin_vpn.endpoint))
-      - not (vpn_network.network | ansible.utils.network_in_network(admin_vpn.endpoint))
-    fail_msg: Device and gateway must be distinct usable addresses; LAN, VPN and endpoint must not overlap.
-
-- name: Record all destinations of the single administrator profile
-  ansible.builtin.set_fact:
-    vpn_destinations: "{{ [vpn_network.lan, vpn_network.network] + ([vpn_network.remote_lan] if vpn_network.remote_lan else []) }}"
+    that: not (item | ansible.utils.network_in_network(site.admin.endpoint))
+    fail_msg: "The VPN endpoint {{ site.admin.endpoint }} lies inside {{ item }}."
+  loop: "{{ vpn_destinations }}"
 
 - name: Read existing IPv4 routes from all tables
   ansible.builtin.command:

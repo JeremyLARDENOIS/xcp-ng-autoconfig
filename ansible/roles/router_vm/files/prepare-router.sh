@@ -1,27 +1,28 @@
 set -eu
 sr=$1
 template=$2
-network=$(xe network-list name-label=private-net --minimal)
-case "$network" in ''|*,*) echo 'Expected one private network' >&2; exit 1;; esac
-vm=$(xe vm-list name-label=router-v1 is-a-template=false is-control-domain=false --minimal)
+uplink=$3
+network=$(xe network-list name-label="$uplink" --minimal)
+case "$network" in ''|*,*) echo "Expected one $uplink network" >&2; exit 1;; esac
+vm=$(xe vm-list name-label=router-v2 is-a-template=false is-control-domain=false --minimal)
 case "$vm" in *,*) echo 'Multiple router VMs' >&2; exit 1;; esac
 # A previous vm-copy could have copied the template flag as well.
-failed_template=$(xe template-list name-label=router-v1 --minimal)
+failed_template=$(xe template-list name-label=router-v2 --minimal)
 case "$failed_template" in *,*) echo 'Multiple router templates' >&2; exit 1;; esac
 if [ -n "$failed_template" ]; then
     test -z "$vm"
-    test "$(xe vm-param-get uuid="$failed_template" param-name=other-config param-key=xcpng-autoconfig-router)" = v1
+    test "$(xe vm-param-get uuid="$failed_template" param-name=other-config param-key=xcpng-autoconfig-router)" = v2
     test "$(xe vm-param-get uuid="$failed_template" param-name=power-state)" = halted
-    test -z "$(xe template-list name-label=router-v1-failed-copy --minimal)"
-    xe vm-param-set uuid="$failed_template" name-label=router-v1-failed-copy other-config:auto_poweron=false
+    test -z "$(xe template-list name-label=router-v2-failed-copy --minimal)"
+    xe vm-param-set uuid="$failed_template" name-label=router-v2-failed-copy other-config:auto_poweron=false
     echo CHANGED
 fi
 if [ -z "$vm" ]; then
-    vm=$(xe vm-install template-uuid="$template" sr-uuid="$sr" new-name-label=router-v1)
-    xe vm-param-set uuid="$vm" other-config:xcpng-autoconfig-router=v1
+    vm=$(xe vm-install template-uuid="$template" sr-uuid="$sr" new-name-label=router-v2)
+    xe vm-param-set uuid="$vm" other-config:xcpng-autoconfig-router=v2
     echo CHANGED
 fi
-test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-router)" = v1
+test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-router)" = v2
 test "$(xe vm-param-get uuid="$vm" param-name=is-a-template)" = false
 if [ "$(xe vm-param-get uuid="$vm" param-name=HVM-boot-params param-key=firmware 2>/dev/null || true)" != uefi ] ||
    [ "$(xe vm-param-get uuid="$vm" param-name=platform param-key=device-model 2>/dev/null || true)" != qemu-upstream-uefi ]; then
@@ -53,8 +54,9 @@ if [ "$size" -lt 8589934592 ]; then
     xe vdi-resize uuid="$root" disk-size=8589934592
     echo CHANGED
 fi
-vif=$(xe vif-list vm-uuid="$vm" --minimal)
-case "$vif" in *,*) echo 'Expected one router interface' >&2; exit 1;; esac
+# Device 0 is the uplink; router_interfaces adds the LANs afterwards.
+vif=$(xe vif-list vm-uuid="$vm" device=0 --minimal)
+case "$vif" in *,*) echo 'Expected one router uplink interface' >&2; exit 1;; esac
 if [ -z "$vif" ]; then
     test "$(xe vm-param-get uuid="$vm" param-name=power-state)" = halted
     vif=$(xe vif-create vm-uuid="$vm" network-uuid="$network" device=0 mac=random)

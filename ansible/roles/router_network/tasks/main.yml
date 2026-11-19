@@ -1,8 +1,8 @@
 ---
-- name: Validate the supported router subnet size
+- name: Require the validated site model
   ansible.builtin.assert:
-    that: router_address.endswith('/24')
-    fail_msg: Guest routing currently supports /24 private networks.
+    that: site is defined
+    fail_msg: Run the site_model role first.
 
 - name: Configure guest routing
   become: true
@@ -33,7 +33,7 @@
         mode: '0644'
         content: |
           [Unit]
-          Description=Private router firewall
+          Description=Router firewall (xcp-ng-autoconfig)
           After=nftables.service
           Before=network-pre.target
           Wants=network-pre.target
@@ -65,10 +65,8 @@
           net.ipv4.ip_forward = 1
           net.ipv4.conf.all.send_redirects = 0
           net.ipv4.conf.default.send_redirects = 0
-          net.ipv4.conf.eth0.send_redirects = 0
           net.ipv4.conf.all.accept_redirects = 0
           net.ipv4.conf.default.accept_redirects = 0
-          net.ipv4.conf.eth0.accept_redirects = 0
           net.ipv6.conf.all.forwarding = 0
 
     - name: Apply routing settings if their live values differ

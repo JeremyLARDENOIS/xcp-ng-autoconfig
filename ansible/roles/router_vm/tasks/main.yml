@@ -1,16 +1,14 @@
 ---
-- name: Validate router configuration
+- name: Require the validated site model and the router SSH key
   ansible.builtin.assert:
     that:
-      - router_address | default('') == bootstrap_host_address | regex_replace('\.254/', '.1/')
-      - router_dns_servers | default([]) | length > 0
+      - site is defined
       - router_ssh_public_key_file | default('') | length > 0
-    fail_msg: Set the router .1 address, external DNS servers and SSH public key path.
+    fail_msg: Run the site_model role first and set router_ssh_public_key_file.
 
-- name: Read the public SSH key and remember the bastion
+- name: Read the public SSH key
   ansible.builtin.set_fact:
     router_public_key: "{{ lookup('file', router_ssh_public_key_file) | trim }}"
-    router_bastion: "{{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }}:{{ ansible_port | default(22) }}"
     router_work: "{{ playbook_dir }}/../../private/routers/{{ inventory_hostname }}"
     router_stage: "/var/run/sr-mount/{{ template_sr_uuid }}/.xcpng-autoconfig-router"
 
@@ -32,16 +30,16 @@
 - name: Locate and check the router VM without changing it
   ansible.builtin.raw: |
     set -eu
-    vm=$(xe vm-list name-label=router-v1 is-a-template=false is-control-domain=false --minimal)
+    vm=$(xe vm-list name-label=router-v2 is-a-template=false is-control-domain=false --minimal)
     case "$vm" in *,*) echo 'Multiple router VMs' >&2; exit 1;; esac
     if [ -n "$vm" ]; then
-      test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-router)" = v1
+      test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-router)" = v2
     fi
-    template=$(xe template-list name-label=router-v1 --minimal)
+    template=$(xe template-list name-label=router-v2 --minimal)
     case "$template" in *,*) echo 'Multiple router templates' >&2; exit 1;; esac
     if [ -n "$template" ]; then
       test -z "$vm"
-      test "$(xe vm-param-get uuid="$template" param-name=other-config param-key=xcpng-autoconfig-router)" = v1
+      test "$(xe vm-param-get uuid="$template" param-name=other-config param-key=xcpng-autoconfig-router)" = v2
     fi
   changed_when: false
   check_mode: false
@@ -51,7 +49,7 @@
   block:
     - name: Create or reuse the router root disk and interface
       ansible.builtin.raw: |
-        set -- {{ template_sr_uuid | quote }} {{ template_vm_uuid | quote }}
+        set -- {{ template_sr_uuid | quote }} {{ template_vm_uuid | quote }} {{ site.uplink.xcp_label | quote }}
         {{ lookup('file', role_path ~ '/files/prepare-router.sh') }}
       register: router_prepare
       changed_when: "'CHANGED' in router_prepare.stdout"
@@ -127,7 +125,7 @@
 
     - name: Import and attach the seed before first boot
       ansible.builtin.raw: |
-        set -- {{ router_uuid | quote }} {{ template_sr_uuid | quote }} {{ router_stage | quote }}
+        set -- {{ router_uuid | quote }} {{ template_sr_uuid | quote }} {{ router_stage | quote }} {{ site.mode | quote }}
         {{ lookup('file', role_path ~ '/files/start-router.sh') }}
       register: router_start
       changed_when: "'CHANGED' in router_start.stdout"

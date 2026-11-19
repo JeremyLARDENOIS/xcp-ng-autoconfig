@@ -1,0 +1,7 @@
+# Managed by Ansible (host_gateway role). Read by /usr/local/sbin/xcpng-gateway.
+TRANSIT={{ site.host_address }}
+ROUTER={{ site.router_ip }}
+ROUTES="{{ site.gateway.routes | join(' ') }}"
+NAT_SOURCES="{{ site.gateway.nat_sources | join(' ') }}"
+FORWARDS="{{ site.gateway.forwards | join(' ') }}"
+HOST_ACCESS="{{ site.gateway.host_access | join(' ') }}"

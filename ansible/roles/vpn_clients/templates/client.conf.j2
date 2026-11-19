@@ -1,16 +1,16 @@
-# Administration VPN profile for {{ item.key }} through {{ inventory_hostname }}.
-# Managed by vpn.yml: remove it from admin_vpn.clients to revoke it.
+# Administration VPN profile for {{ item.name }} through {{ inventory_hostname }}.
+# Managed by site.yml: remove it from admin_vpn.clients to revoke it.
 [Interface]
-{% if item.value.public_key is defined %}
+{% if item.public_key %}
 # The client generated its own key pair: insert that private key here.
 PrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY
 {% else %}
-PrivateKey = {{ lookup('ansible.builtin.file', admin_vpn_clients_dir ~ '/' ~ item.key ~ '.key') | trim }}
+PrivateKey = {{ lookup('ansible.builtin.file', admin_vpn_clients_dir ~ '/' ~ item.name ~ '.key') | trim }}
 {% endif %}
-Address = {{ item.value.address }}
+Address = {{ item.address }}
 
 [Peer]
 PublicKey = {{ admin_vpn_gateway_key }}
-Endpoint = {{ admin_vpn.endpoint }}:51821
-AllowedIPs = {{ admin_vpn_client_destinations | join(', ') }}
+Endpoint = {{ site.admin.endpoint }}:{{ site.admin.port }}
+AllowedIPs = {{ item.destinations | join(', ') }}
 PersistentKeepalive = 25

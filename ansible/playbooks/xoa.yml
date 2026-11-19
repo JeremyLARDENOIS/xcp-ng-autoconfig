@@ -1,4 +1,11 @@
 ---
+- name: Validate the site model
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  roles:
+    - role: site_model
+
 - name: Register the inventory pools in Xen Orchestra
   hosts: xcpng
   strategy: linear

@@ -1,12 +1,14 @@
 ---
+# The administration gateway: wg-admin on the router. Its firewall rules are
+# part of the router firewall (router_network), built from the site model.
 - name: Require the reconciled client peers
   ansible.builtin.assert:
     that:
       - admin_vpn_peers is defined
-      - admin_vpn_network is defined
+      - site.admin is not none
     fail_msg: Reconcile the administration VPN clients before configuring the gateway.
 
-- name: Configure the administration VPN guest
+- name: Configure the administration VPN gateway
   become: true
   when: not ansible_check_mode
   block:
@@ -25,6 +27,7 @@
         group: root
         mode: '0700'
 
+    # A key restored by vpn_keys_restore is kept: existing profiles stay valid.
     - name: Generate and preserve the gateway private key
       ansible.builtin.shell: |
         set -eu
@@ -51,7 +54,7 @@
         candidate=$(mktemp /etc/wireguard/.wg-admin.XXXXXX)
         trap 'rm -f "$candidate"' EXIT
         {
-          printf '[Interface]\nAddress = %s\nListenPort = 51821\nPrivateKey = ' {{ admin_vpn.address | quote }}
+          printf '[Interface]\nAddress = %s\nListenPort = %s\nPrivateKey = ' {{ site.admin.address | quote }} {{ site.admin.port | string | quote }}
           cat /etc/wireguard/admin.key
         {% for peer in admin_vpn_peers %}
           printf '\n# %s\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n' {{ peer.name | quote }} {{ peer.public_key | quote }} {{ peer.address | quote }}
@@ -65,36 +68,7 @@
       changed_when: "'CHANGED' in admin_vpn_gateway_config.stdout"
       no_log: true
 
-    - name: Write the administration interface input firewall
-      ansible.builtin.template:
-        src: admin.nft.j2
-        dest: /etc/xcpng-admin.nft
-        owner: root
-        group: root
-        mode: '0600'
-        validate: /usr/sbin/nft --check --file %s
-      register: admin_vpn_firewall
-
-    - name: Install the administration firewall service
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/xcpng-admin-firewall.service
-        owner: root
-        group: root
-        mode: '0644'
-        content: |
-          [Unit]
-          Description=Administration VPN interface firewall
-          After=nftables.service xcpng-router-firewall.service
-          Before=wg-quick@wg-admin.service
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          ExecStart=/usr/sbin/nft --file /etc/xcpng-admin.nft
-          [Install]
-          WantedBy=multi-user.target
-      register: admin_vpn_firewall_service
-
-    - name: Require the firewall before the VPN starts
+    - name: Prepare the VPN service dependency
       ansible.builtin.file:
         path: /etc/systemd/system/wg-quick@wg-admin.service.d
         state: directory
@@ -102,7 +76,7 @@
         group: root
         mode: '0755'
 
-    - name: Install the VPN service firewall dependency
+    - name: Start the VPN only after the router firewall
       ansible.builtin.copy:
         dest: /etc/systemd/system/wg-quick@wg-admin.service.d/firewall.conf
         owner: root
@@ -110,20 +84,14 @@
         mode: '0644'
         content: |
           [Unit]
-          Requires=xcpng-admin-firewall.service
-          After=xcpng-admin-firewall.service
+          Requires=xcpng-router-firewall.service
+          After=xcpng-router-firewall.service
       register: admin_vpn_service_dependency
-
-    - name: Apply the input firewall before enabling the interface
-      ansible.builtin.systemd_service:
-        name: xcpng-admin-firewall.service
-        daemon_reload: "{{ admin_vpn_firewall_service.changed or admin_vpn_service_dependency.changed }}"
-        enabled: true
-        state: "{{ 'restarted' if admin_vpn_firewall.changed or admin_vpn_firewall_service.changed else 'started' }}"
 
     - name: Enable the persistent administration VPN interface
       ansible.builtin.systemd_service:
         name: wg-quick@wg-admin.service
+        daemon_reload: "{{ admin_vpn_service_dependency.changed }}"
         enabled: true
         state: started
 
@@ -133,10 +101,11 @@
       ansible.builtin.shell: |
         set -eu
         expected=$(sed -n 's/^Address = //p' /etc/wireguard/wg-admin.conf)
+        port=$(sed -n 's/^ListenPort = //p' /etc/wireguard/wg-admin.conf)
         if ! ip -4 -o addr show dev wg-admin | grep -qF " $expected "; then
           systemctl restart wg-quick@wg-admin.service
           echo CHANGED
-        elif [ "$(wg show wg-admin listen-port)" != 51821 ]; then
+        elif [ "$(wg show wg-admin listen-port)" != "$port" ]; then
           systemctl restart wg-quick@wg-admin.service
           echo CHANGED
         fi

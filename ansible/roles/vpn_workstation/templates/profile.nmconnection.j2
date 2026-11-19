@@ -10,7 +10,7 @@ private-key={{ lookup('ansible.builtin.file', vpn_workstation_key_file) | trim }
 peer-routes=true
 
 [wireguard-peer.{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../private/wireguard/sites/' ~ inventory_hostname ~ '.pub') | trim }}]
-endpoint={{ admin_vpn.endpoint }}:51821
+endpoint={{ site.admin.endpoint }}:{{ site.admin.port }}
 allowed-ips={{ vpn_destinations | join(';') }};
 persistent-keepalive=25
 

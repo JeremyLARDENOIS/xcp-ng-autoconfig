@@ -1,19 +1,24 @@
 ---
-- name: Require the private pool address
+# XOA reaches Dom0 through the router: on its transit address when Dom0 is the
+# uplink, otherwise on its management address (override with xoa_pool_address).
+- name: Require the site model of the pool
   ansible.builtin.assert:
-    that:
-      - hostvars[pool_name].bootstrap_host_address is defined
-      - hostvars[pool_name].bootstrap_host_address is match('^10\.[0-9]+\.[0-9]+\.[0-9]+/24$')
-    fail_msg: Set bootstrap_host_address for each single-host pool.
+    that: hostvars[pool_name].site is defined
+    fail_msg: Run the site_model role on {{ pool_name }} first.
 
 - name: Identify existing registrations by endpoint or inventory label
   ansible.builtin.set_fact:
-    xoa_pool_host: "{{ hostvars[pool_name].bootstrap_host_address.split('/')[0] }}"
+    xoa_pool_host: >-
+      {{ hostvars[pool_name].xoa_pool_address
+         | default(hostvars[pool_name].site.host_ip or hostvars[pool_name].ansible_host | default(pool_name), true) }}
     xoa_pool_matches: []
+
+- name: Record the aliases of the pool
+  ansible.builtin.set_fact:
     xoa_pool_aliases: >-
-      {{ [pool_name, hostvars[pool_name].bootstrap_host_address.split('/')[0],
+      {{ [pool_name, xoa_pool_host,
           hostvars[pool_name].ansible_host | default(pool_name),
-          (hostvars[pool_name].site_vpn | default({})).get('endpoint', '')]
+          (hostvars[pool_name].site.site or {}).get('endpoint', '')]
          | reject('equalto', '') | unique | list }}
 
 - name: Collect matching registrations
@@ -31,7 +36,7 @@
       - xoa_pool_matches | length == 0 or xoa_pool_matches[0].host == xoa_pool_host
     fail_msg: >-
       {{ pool_name }} already has an ambiguous registration or uses another endpoint.
-      Review its connection in XOA and switch it to the inventory private address before retrying.
+      Review its connection in XOA: remove it, or switch it to {{ xoa_pool_host }}, before retrying.
       Existing connections are never replaced or deleted automatically.
 
 - name: Check the certificate policy of an existing registration

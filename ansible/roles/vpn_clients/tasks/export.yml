@@ -1,13 +1,10 @@
 ---
 # Runs after the gateway exported its public key. Each active client gets a
 # wg-quick profile to hand over; self-keyed clients get a placeholder instead
-# of a private key.
+# of a private key. Each profile only routes what its client may reach.
 - name: Read the gateway public key
   ansible.builtin.set_fact:
     admin_vpn_gateway_key: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../private/wireguard/sites/' ~ inventory_hostname ~ '.pub') | trim }}"
-    admin_vpn_client_destinations: >-
-      {{ [router_address | ansible.utils.ipaddr('network/prefix'), admin_vpn_network]
-         + ([vpn_sites_remote_lan] if vpn_sites_remote_lan | default('') else []) }}
 
 - name: Validate the gateway public key
   ansible.builtin.assert:
@@ -17,9 +14,9 @@
 - name: Write each active client profile
   ansible.builtin.template:
     src: client.conf.j2
-    dest: "{{ admin_vpn_clients_dir }}/{{ item.key }}.conf"
+    dest: "{{ admin_vpn_clients_dir }}/{{ item.name }}.conf"
     mode: '0600'
   loop: "{{ admin_vpn_active }}"
   loop_control:
-    label: "{{ item.key }}"
+    label: "{{ item.name }}"
   no_log: true
