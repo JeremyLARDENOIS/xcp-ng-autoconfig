@@ -11,6 +11,35 @@
   roles:
     - role: site_model
 
+# Fails before any change rather than after the whole infrastructure run.
+- name: Check sudo on this workstation
+  hosts: xcpng
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [vpn, workstation]
+  vars:
+    ansible_become_exe: "{{ '/usr/bin/sudo.ws' if '/usr/bin/sudo.ws' is file else '/usr/bin/sudo' }}"
+    ansible_python_interpreter: /usr/bin/python3
+  tasks:
+    - name: Require sudo for the workstation steps
+      when: >-
+        vpn_workstation_client is defined and vpn_configure_workstation | default(true) | bool
+        and ansible_play_hosts | map('extract', hostvars, ['site', 'admin']) | select | list | length > 0
+        and not ansible_check_mode
+      run_once: true
+      block:
+        - name: Run a command with sudo
+          ansible.builtin.command: /bin/true
+          become: true
+          changed_when: false
+      rescue:
+        - name: Explain how to provide sudo
+          ansible.builtin.fail:
+            msg: >-
+              The workstation steps need sudo on this machine. Rerun with
+              --ask-become-pass, or skip them with -e vpn_configure_workstation=false.
+
 - name: Prepare XCP-ng networks, the Dom0 uplink and the router VM
   hosts: xcpng
   gather_facts: false
