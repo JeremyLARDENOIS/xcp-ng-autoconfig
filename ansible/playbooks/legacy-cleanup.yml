@@ -1,0 +1,9 @@
+---
+# One-off removal of the single-network layout (router-v1 on private-net)
+# before deploying site.yml on the same host. See docs/setup.md.
+- name: Remove the single-network layout
+  hosts: xcpng
+  gather_facts: false
+  any_errors_fatal: true
+  roles:
+    - role: legacy_cleanup

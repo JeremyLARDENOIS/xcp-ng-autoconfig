@@ -1,0 +1,23 @@
+---
+- name: Require an explicit confirmation
+  ansible.builtin.assert:
+    that: confirm_legacy_cleanup | default('') == 'yes'
+    fail_msg: >-
+      This removes router-v1, private-net and their Dom0 rules on the selected
+      hosts. Back up the router WireGuard keys first, then rerun with
+      -e confirm_legacy_cleanup=yes (add -e legacy_cleanup_xoa=true to also
+      remove xoa-v1, and -e legacy_cleanup_lan=prod to move the remaining VMs
+      to lan-prod).
+
+- name: Remove the single-network layout from Dom0
+  ansible.builtin.raw: |
+    set -- {{ (legacy_cleanup_xoa | default(false) | bool) | string | lower | quote }} {{ ('lan-' ~ legacy_cleanup_lan) | quote if legacy_cleanup_lan | default('') else "''" }}
+    {{ lookup('file', role_path ~ '/files/cleanup.sh') }}
+  register: legacy_cleanup_result
+  changed_when: "'CHANGED' in legacy_cleanup_result.stdout"
+  when: not ansible_check_mode
+
+- name: Report what was removed
+  ansible.builtin.debug:
+    msg: "{{ legacy_cleanup_result.stdout_lines | select('match', '^(CHANGED|KEPT) ') | map('regex_replace', '^(CHANGED|KEPT) ', '') | list or ['nothing left to remove'] }}"
+  when: not ansible_check_mode
