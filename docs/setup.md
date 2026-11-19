@@ -1,29 +1,42 @@
 # Set up an XCP-ng host
 
-`ansible/playbooks/setup.yml` is the single entry point for the initial setup.
-It creates the `private-net` internal network and imports an
-unmodified official Debian RAW image as a generic template. Host addressing,
-routing, router deployment and XOA deployment are included in the initial setup.
-Administration VPN deployment belongs to [vpn.yml](vpn.md), not this playbook.
-The setup also activates the private bridge and assigns the host private address.
+`ansible/playbooks/site.yml` converges each XCP-ng host to its inventory model:
+the XCP-ng networks, the Dom0 uplink of a fresh host, a router VM, one router
+interface per LAN and the router firewall. The same router works in two modes:
+
+```
+dom0 uplink (fresh host)                       routed uplink (existing network)
+
+Internet                                       existing XCP-ng network (PIF/VLAN)
+   | physical interface                               |
+ [Dom0] NAT, port forwards                            |
+   | xcpng-uplink (transit, no PIF)                   |
+ [router-v2] ---------- same configuration ---- [router-v2]
+   |-- lan-prod (internal network)
+   |-- lan-lab  (internal network)
+```
+
+Dom0 is never on a LAN: VMs reach it only through the router firewall. LANs
+are isolated from each other unless explicitly allowed.
+
+The same playbook deploys XOA (below), the administration VPN and the
+intersite tunnel ([VPN documentation](vpn.md)). Use tags to run a part only:
+`network`, `xoa`, `vpn` or `workstation`.
 
 ## Requirements
 
-- XCP-ng 8.3 hosts accessible over SSH as `root`.
+- XCP-ng 8.3 single-host pools accessible over SSH as `root`.
 - A mounted ext SR on each host.
 - Ansible, Bash, `curl`, OpenSSH, `genisoimage`, `sha512sum` and `sha256sum` on the workstation.
 - Workstation Internet access and space to cache the RAW image.
 - SR space for both the staged image and imported disk, plus 1 GiB.
 
-Remote tasks use Ansible's `raw` module, so the host does not need a compatible
-Python interpreter. The image is neither converted nor customized.
+Dom0 tasks use Ansible's `raw` module, so the host does not need a compatible
+Python interpreter. Run all commands from the repository root so Ansible loads
+`ansible.cfg`. If the inventory has encrypted variables, also pass
+`--ask-vault-pass`. See [inventory secrets with Vault](xoa.md#prepare-credentials).
 
 ## Prepare the inventory
-
-Run all commands from the repository root so Ansible loads `ansible.cfg`.
-
-If the inventory has encrypted variables, also pass `--ask-vault-pass` when
-running this playbook. See [inventory secrets with Vault](xoa.md#prepare-credentials).
 
 ```sh
 mkdir -p private
@@ -37,57 +50,123 @@ to its destination Local storage SR UUID:
 xe sr-list params=uuid,name-label,type,content-type
 ```
 
-Verify SSH access and host keys before proceeding. Use an SSH agent for encrypted
-keys. Transfers use the inventory host address, user and port; configure other
-SSH options in your SSH configuration, since Ansible-only SSH arguments are not
-forwarded to `scp`. Keep real configuration and secrets in the ignored `private/`
-directory.
+Verify SSH access and host keys before proceeding. Use an SSH agent for
+encrypted keys. Transfers use the inventory host address, user and port;
+configure other SSH options in your SSH configuration, since Ansible-only SSH
+arguments are not forwarded to `scp`. Keep real configuration and secrets in
+the ignored `private/` directory.
 
-## Run the setup
+Set `router_ssh_public_key_file` to your public key and `router_dns_servers` to
+external resolvers. Each host then describes its router:
+
+```yaml
+host01:
+  router:
+    uplink:
+      network: dom0          # or the name-label of an existing XCP-ng network
+      address: 10.20.0.2/30  # router side of the uplink
+      gateway: 10.20.0.1     # Dom0 (dom0 mode) or the upstream router
+    networks:
+      prod:
+        address: 10.20.1.1/24
+      lab:
+        address: 10.20.3.1/24
+        internet: false
+    allow:
+      - {from: prod, to: lab}
+```
+
+| Setting | Meaning |
+|---|---|
+| `uplink.network` | `dom0` for a fresh host; otherwise the exact name-label of an existing network. |
+| `uplink.address`, `uplink.gateway` | Router address and next hop. In `dom0` mode they form a private transit network and the gateway is Dom0's address. |
+| `uplink.nat` | Routed mode only: masquerade the LANs behind the router's address when the upstream router has no route to them. Default `false`. |
+| `uplink.bastion` | Routed mode only: SSH jump host used to reach the router, such as `admin@jump.example.com:22`. Default: direct SSH. |
+| `uplink.ssh_sources` | Routed mode only: networks allowed to SSH to the router. Default `[0.0.0.0/0]`. In `dom0` mode only Dom0 can. |
+| `networks.NAME.address` | Router address and prefix on that LAN; VMs use it as their gateway. Names use 1 to 10 lowercase letters or digits. |
+| `networks.NAME.internet` | Allow the LAN to open connections through the uplink. Default `true`. |
+| `allow` | LAN-to-LAN flows: `from` may open connections to `to`; replies are allowed. |
+
+The playbook stops before changing anything if a setting is unknown, an
+address is not a usable host address, or two networks overlap. Use distinct
+subnets on each site; the intersite VPN routes them together. The settings of
+the former single-network layout (`bootstrap_host_address`, `router_address`,
+`xoa_address`, `https_forward_address`) are rejected: see
+[Migrate from the single-network layout](#migrate-from-the-single-network-layout).
+
+## Run
 
 Start with one inventory host:
 
 ```sh
-ansible-playbook -i private/hosts.yml ansible/playbooks/setup.yml --limit host01 --check
-ansible-playbook -i private/hosts.yml ansible/playbooks/setup.yml --limit host01
+ansible-playbook -i private/hosts.yml ansible/playbooks/site.yml --limit host01 --check
+ansible-playbook -i private/hosts.yml ansible/playbooks/site.yml --limit host01
 ```
 
-Check mode queries the host without creating resources, downloading or importing
-an image. It does not validate a real import or boot. Apply runs both implemented
-steps and prints their UUIDs. Repeat the apply command: resources should be reused
-without reported changes. Verify the first host before repeating for other hosts.
-Do not run concurrent setups against the same pool or local image cache.
+Check mode validates the model and reads host state without creating resources.
+It cannot reach a router that does not exist yet. Repeat the apply command: the
+second run should report no changes. Verify the first host before others. Do
+not run concurrent setups against the same pool or local image cache.
 
-## Internal network
+Plays run in this order: model validation, XCP-ng networks, Dom0 uplink (`dom0`
+mode only), Debian template, router VM, router bootstrap checks, LAN interfaces,
+routing and firewall, XOA, then the [VPN](vpn.md) plays.
 
-This playbook creates an internal XAPI network named `private-net` on each
-selected host, with an explicit bridge name of `private-net`. It uses `xe` without attaching a physical interface or changing
-the management network. See the [XCP-ng networking documentation](https://docs.xcp-ng.org/networking/)
-and the [xe command reference](https://docs.xcp-ng.org/appendix/cli_reference/).
+## XCP-ng networks
 
-An internal network provides Layer 2 connectivity. This step assigns no subnet,
-IP address, gateway, or NAT rule. Guest addressing comes in later steps.
+The `xcp_networks` role creates internal networks (no PIF) tagged
+`other-config:xcpng-autoconfig`:
 
-The playbook reuses an existing network if its name is unique, its bridge is
-`private-net`, and it has no PIF. Ambiguous names and physical interfaces cause the playbook to stop.
-If its bridge has another name, the playbook deletes and recreates the network
-only if it has no PIF and no VIF, including interfaces of stopped VMs. Its UUID
-changes. Check mode runs the required checks without deleting or creating anything.
-If recreation fails after deletion, rerun the playbook to create the missing network.
+- `xcpng-uplink` with bridge `xcpng-uplink`, in `dom0` mode;
+- `lan-NAME` for each declared LAN.
 
-### Verify the network
+A network with the same name but without the project tag is never adopted: the
+playbook stops. In routed mode, the uplink network must already exist exactly
+once. LAN networks removed from the inventory are destroyed after the router
+interface is removed, only if no other VM uses them; otherwise the playbook
+names those VMs and stops.
 
 ```sh
-xe network-list name-label=private-net params=uuid,name-label,bridge
+xe network-list other-config:xcpng-autoconfig=lan params=uuid,name-label,bridge
 ```
 
-Connectivity can be tested once a VM is attached. The absence of an active bridge
-without an attached VM does not by itself indicate failure. Persistence after
-reboot has not yet been validated by this project.
+## Dom0 uplink
+
+In `dom0` mode, the `host_gateway` role installs `/usr/local/sbin/xcpng-gateway`,
+its settings in `/etc/xcpng-autoconfig/gateway.conf` and
+`xcpng-gateway.service`, which reapplies them at boot after XAPI. It:
+
+- attaches `xcpng-uplink` to Dom0 and assigns the gateway address;
+- routes every LAN through the router, recording the routes it owns in
+  `/var/lib/xcpng-autoconfig/gateway-routes` and refusing to replace foreign ones;
+- masquerades the router and the LANs with `internet: true` on the default-route
+  interface; other LANs get no Internet access;
+- drops everything else arriving on `xcpng-uplink`, so VMs cannot reach Dom0
+  services;
+- applies the port forwards: the WireGuard ports of the [VPN](vpn.md) and the
+  optional [public HTTPS forwarding](#optional-public-https-forwarding);
+- accepts from the router side only the flows the model allows: HTTPS from XOA
+  (local or intersite) and SSH/HTTPS from VPN administrators;
+- drops IPv6 forwarding on the transit bridge.
+
+It owns only the `XCPNG-GW-FWD`, `XCPNG-GW-OUT`, `XCPNG-GW-IN`, `XCPNG-GW-NAT`
+and `XCPNG-GW-DNAT` chains and their jumps; each chain is rewritten as a whole
+when the inventory changes. The rest of the host firewall is not modified.
+
+```sh
+systemctl status xcpng-gateway.service --no-pager
+ip -4 -br address show xcpng-uplink
+ip -4 route show dev xcpng-uplink
+iptables -S XCPNG-GW-FWD
+iptables -t nat -S XCPNG-GW-NAT
+```
+
+A successful oneshot service shows as active (exited). If another service
+reloads the firewall later, run `systemctl restart xcpng-gateway.service`.
 
 ## Debian template
 
-Step 2 imports an unmodified Debian 13 cloud image into an existing ext SR.
+The `debian_template` role imports an unmodified Debian 13 cloud image into an existing ext SR.
 No packages are installed in the image. It is not resized, converted or booted.
 The template has no VIF, site address, injected account, key or cloud-init seed.
 Guest configuration and additional packages come later.
@@ -159,297 +238,189 @@ after validation, with no import running; preserve the cached source and checksu
 References: [Debian cloud images](https://wiki.debian.org/Cloud) and
 [XCP-ng xe commands](https://docs.xcp-ng.org/appendix/cli_reference/).
 
-## Remove the deployment network
-
-Only remove a network created for this deployment, and only when no VM uses it.
-Check its VIFs before deleting the network by UUID. Replace `NETWORK_UUID` with
-the recorded value:
-
-```sh
-xe vif-list network-uuid=NETWORK_UUID
-xe network-destroy uuid=NETWORK_UUID
-```
-
-Do not delete a pre-existing network reused by the playbook.
-
-## Private host address
-
-Set `bootstrap_host_address` in each inventory host to its private `.254` address
-with a CIDR prefix. Use distinct private subnets for each site.
-
-The `host_network` role activates `private-net` through `xe network-attach`, then
-assigns the address without changing the public interface, default route or
-firewall. It refuses multiple-host pools, physical interfaces on this network,
-and conflicting private addresses. Check mode only validates and reads state.
-
-A oneshot service, `xcpng-private-net.service`, repeats this configuration after
-`xapi.service` at host boot. The script sets an explicit command search path
-and waits for XAPI to answer, with bounded retries. It does not continuously
-monitor the bridge.
-Recovery after the last VM stops or a toolstack restart remains to be tested;
-this boot service alone does not demonstrate that behavior.
-
-Run the setup twice and check for zero changes on the second run. Reboot one
-host manually, then check on the host before rerunning the setup:
-
-```sh
-systemctl status xcpng-private-net.service --no-pager
-journalctl -b -u xcpng-private-net.service --no-pager
-ip -4 -br address show private-net
-ip -4 route show dev private-net
-```
-
-A successful oneshot service can show as inactive after completion. Verify its
-exit status and the address itself. Bridge activation and private addressing at host boot have been validated.
-IPv4 forwarding and outbound NAT are configured for the router address `.1`
-only. Other VMs will use the router rather than bypassing it through Dom0.
-Guest connectivity remains to be tested.
-
-To undo only this step, disable the service and remove the configured address:
-
-```sh
-systemctl disable --now xcpng-private-net.service
-ip address del PRIVATE_HOST_CIDR dev private-net
-```
-
-Replace `PRIVATE_HOST_CIDR` with your configured address. The internal network
-and public host configuration are preserved.
-
-### Router Internet access
-
-The startup script enables IPv4 forwarding and detects the single default-route
-interface. It adds a project-owned `XCPNG-PRIVATE-FWD` chain, scoped jumps for
-traffic entering or leaving `private-net`, and a marked MASQUERADE rule for `.1`.
-Only outbound router traffic and its established or related responses are
-accepted. Other forwarded private traffic is dropped, including IPv6.
-No inbound port forwarding is added. INPUT and OUTPUT rules are preserved.
-
-The existing SSH access and host management exposure are unchanged. This step
-does not yet restrict public management services. Reboot persistence of the new
-forwarding rules and Internet connectivity from a guest still require validation.
-The script runs at boot after the firewall services; if another service reloads
-firewall rules later, rerun `systemctl restart xcpng-private-net.service`.
-
-After applying twice, verify zero changes on the second run. Reboot one host
-and inspect before running setup again:
-
-```sh
-sysctl net.ipv4.ip_forward
-iptables -S XCPNG-PRIVATE-FWD
-iptables -S FORWARD
-iptables -t nat -S POSTROUTING
-ip6tables -S FORWARD
-```
-
-Expect forwarding to be `1`, scoped jumps to the project chain and a single
-marked NAT rule. A guest test follows when deploying the router.
-
-Disabling the startup service alone does not remove live firewall rules. To undo
-this routing step, first disable the service, then remove the two FORWARD jumps,
-the marked NAT rule and the two marked IPv6 rules shown above by repeating their
-specifications with `-D` instead of `-A`. After removing the jumps, delete only
-the project chain with `iptables -F XCPNG-PRIVATE-FWD` and
-`iptables -X XCPNG-PRIVATE-FWD`. Restore IPv4 forwarding to its previous value
-(`0` on a fresh host) only if no other service needs it. Never flush built-in
-chains or save the entire live firewall as the project's configuration.
-
-## Execution order and concurrency
-
-The host roles run sequentially: `private_net`, `host_network`, `debian_template`,
-then `router_vm`. A second play runs `router_access` and `router_network` in the guests.
-Hosts run in parallel within Ansible's fork limit. The linear strategy ensures
-that downloading and verifying the shared image runs once for all selected hosts.
-The template role owns preparation, transfer and import; each host imports its
-own template after successful preparation. Check mode does not download an image.
-Do not run multiple setup processes against the same pool or shared image cache.
-
 ## Deploy the router VM
 
-Install `genisoimage` on the workstation (for example, `sudo apt install genisoimage` on Debian or Ubuntu). It creates a small CIDATA ISO containing
-NoCloud user data, metadata and network configuration. The ISO is imported as a
-read-only seed disk on the existing ext SR; no ISO SR or image customization is
-required. See [cloud-init NoCloud documentation](https://cloudinit.readthedocs.io/en/26.1/reference/datasources/nocloud.html).
+Install `genisoimage` on the workstation (for example, `sudo apt install genisoimage`
+on Debian or Ubuntu). It creates a small CIDATA ISO containing NoCloud user data,
+metadata and network configuration. The ISO is imported as a read-only seed disk
+on the existing ext SR; no ISO SR or image customization is required. See
+[cloud-init NoCloud documentation](https://cloudinit.readthedocs.io/en/26.1/reference/datasources/nocloud.html).
 
-Set `router_address` to `.1` in the host's subnet, `router_ssh_public_key_file`
-to your public key file and `router_dns_servers` to external DNS resolver
-addresses. The private key stays on your workstation. The router uses the same
-SR as the Debian template. Existing experimental VMs are preserved; the new
-project VM is named `router-v1`.
+The project VM is named `router-v2`. It is installed from the Debian template
+with `xe vm-install`, its root disk grows to 8 GiB, and it gets one interface
+(device 0) on the uplink network before first boot. Cloud-init configures only
+that interface, renamed `uplink`, with the static address, default route and
+DNS resolvers from the inventory, and creates the `debian` SSH user with your
+key and passwordless sudo. Root SSH and password authentication are disabled.
 
-The setup installs a VM from the generic template with `xe vm-install`, grows its root disk to 8 GiB, creates one
-private interface and attaches its seed before first boot. It inherits 1 vCPU,
-1 GiB RAM and UEFI firmware from the template. Cloud-init creates the `debian`
-SSH user with passwordless sudo, static `.1`, Dom0 `.254` as gateway, and external
-DNS. Root SSH and password authentication are disabled. Ansible then installs
-nftables and configures forwarding in the guest through the host bastion.
+Local seed files are stored in `private/routers/INVENTORY_HOST/`. Changing the
+seed after first boot is rejected rather than silently reconfiguring the guest:
+everything after bootstrap is configured by Ansible. Unowned VMs named
+`router-v2` are rejected. The pool auto-power-on flag is also enabled; other VMs
+already marked for auto-power-on may therefore start on future host boots.
 
-Local seed files are stored in `private/routers/INVENTORY_HOST/`. Keep this cache:
-changing the seed after first boot is rejected rather than silently reconfiguring
-a guest. Unowned VMs named `router-v1` are rejected. Interrupted creation before
-an ownership marker may require manual review. The pool auto-power-on flag is
-also enabled; other VMs already marked for auto-power-on may therefore start on
-future host boots.
-
-Start on one host with the usual check and apply commands. The second play in
-the same setup checks guest SSH via the host as ProxyJump, waits for cloud-init,
-and verifies DNS plus an HTTP request to `deb.debian.org`. Limiting the setup by
-the original inventory host name also limits these guest checks. New guest SSH
+The next play reaches the router over SSH, through Dom0 as ProxyJump in `dom0`
+mode, or directly (or through `uplink.bastion`) in routed mode. It waits for
+cloud-init and checks DNS and HTTP access to `deb.debian.org`. New guest SSH
 host keys are accepted on first contact; changed host keys are rejected.
 
-If bootstrap verification fails, the VM is retained for inspection through its
-console. Do not rerun creation with a new name to hide a failed boot. After success,
-repeat setup to verify idempotence. Guest routing, reboot connectivity and recovery
-when the last VIF stops remain to be validated during integration.
+## LAN interfaces
 
-If an earlier setup created a project-owned template named `router-v1` with
-`vm-copy`, it is renamed to `router-v1-failed-copy` and retained with its disks.
-The corrected setup creates a real VM from the original Debian template.
-Nothing is deleted during this recovery. Review and remove the retained failed
-copy separately after successful guest validation.
+The `router_interfaces` role gives the router one interface per LAN:
 
-## Configure guest routing
+1. On Dom0, it removes the interfaces of LANs dropped from the inventory and
+   creates the missing ones on the `lan-NAME` networks.
+2. In the guest, it writes `/etc/systemd/network/20-xcpng-lan-NAME.link`, which
+   names the interface `lan-NAME` from its MAC address, and
+   `20-xcpng-lan-NAME.network`, which assigns the router address.
+3. It plugs the new interfaces into the running router, names them, reloads
+   systemd-networkd and waits for each address.
 
-The `router_network` role supports private /24 networks. Other VMs use `.1` as
-their gateway and external DNS resolvers until DNS services are deployed.
-The router keeps `.254` as its default gateway. Both traffic directions use
-`eth0`; guest masquerading makes Dom0 see the router's `.1` source address,
-matching its existing forwarding and NAT rules. Replies return through the
-router. This is double NAT; private client addresses are hidden from Dom0.
+Names never depend on the order of `ethN` devices. If XAPI refuses to plug or
+unplug an interface while the router runs (no guest agent), the router is
+stopped or rebooted cleanly once and the play waits for it. A VM can have a
+limited number of interfaces; the playbook stops when no slot is left.
 
-The role manages only the `inet xcpng_router` nftables table and a dedicated
-startup service. It permits outbound IPv4 forwarding and established return
-traffic, drops other forwarded traffic, and leaves guest INPUT and OUTPUT
-unchanged. It disables IPv6 forwarding and ICMP redirects, which would otherwise
-allow clients to learn a direct route through `.254`. Same-subnet traffic travels
-directly between VMs and does not pass through this router firewall.
+```sh
+ip -br address    # in the router: uplink, lan-prod, lan-lab...
+networkctl
+```
 
-Apply setup on one host, then rerun to check for zero changes. From the router:
+## Routing and firewall
+
+The `router_network` role enables IPv4 forwarding, disables IPv6 forwarding and
+ICMP redirects, and loads the `inet xcpng_router` nftables table through
+`xcpng-router-firewall.service`. Other tables are preserved.
+
+- Input: replies, ICMP, SSH from the allowed sources on `uplink` and from VPN
+  administrators, and the WireGuard ports; everything else is dropped,
+  including from the LANs.
+- Forward, default drop:
+  - each LAN only forwards packets from its own subnet (anti-spoofing);
+  - LANs with `internet: true` may open connections through `uplink`, but never
+    to the transit network in `dom0` mode, so Dom0 stays unreachable;
+  - `allow` entries open one direction between two LANs;
+  - the optional HTTPS forward is allowed to its target;
+  - XOA may reach Dom0 HTTPS, and Dom0 may reach XOA HTTPS (health check and
+    SSH tunnel);
+  - VPN clients and the intersite tunnel get exactly the flows described in the
+    [VPN documentation](vpn.md).
+- NAT: none in `dom0` mode (Dom0 masquerades, so VMs keep their addresses up to
+  Dom0); in routed mode, only with `uplink.nat: true`.
 
 ```sh
 sudo nft list table inet xcpng_router
-sysctl net.ipv4.ip_forward net.ipv4.conf.eth0.send_redirects
 systemctl status xcpng-router-firewall.service --no-pager
 ```
 
-The existing router Internet check does not validate forwarding for another VM.
-Use a separate test VM on `private-net` with an unused static address (for example
-`10.20.1.10/24`), gateway `10.20.1.1`, and an external DNS resolver. Check an HTTP
-request to `http://deb.debian.org/debian/` from that guest and confirm that the
-router's forwarding and NAT counters increase. Repeat after a host reboot.
-Guest forwarding and reboot persistence remain unvalidated until those tests pass.
-
-To undo guest routing, set `net.ipv4.ip_forward=0` in the project's sysctl file
-and apply it with `sudo sysctl -p /etc/sysctl.d/90-xcpng-router.conf`. Disable the
-service with `sudo systemctl disable --now xcpng-router-firewall.service`, then
-remove only its table with `sudo nft delete table inet xcpng_router`. Restore
-redirect settings to their previous values if needed. The next setup reapplies
-the project configuration.
+To test, attach a VM to `lan-prod` with an unused static address, the router
+LAN address as gateway and an external DNS resolver; check an HTTP request to
+`http://deb.debian.org/debian/` and that it cannot reach Dom0's transit address.
 
 ## Deploy the official XOA appliance
 
-Set `xoa_address` only on the host that will run XOA, using an unused private
-/24 address such as `.2`. Omit it on other hosts. Setup runs the `xoa` role after
-guest routing configuration. It uses the existing template SR, keeps the official
-appliance resources and firmware, attaches its interface to `private-net`, and
-sets static networking through the documented `xenstore-data` parameters before
-boot. The gateway is the router `.1`, and DNS is the first external router resolver.
-See the [official deployment documentation](https://docs.xen-orchestra.com/xoa/).
+Declare XOA on the host that runs it, on one of its LANs:
 
-The official `https://xoa.io/xva` endpoint is mutable. The first downloaded image
-is retained in `private/xoa/`, and a local SHA-256 verifies cache and transfer
-integrity; it does not authenticate the image against a publisher signature.
-Staging uses the ext SR mount, not Dom0 system storage. Keep sufficient space on
-the workstation and SR for the downloaded XVA and imported disks. No appliance
-update or replacement occurs automatically.
+```yaml
+host01:
+  xoa:
+    network: prod
+    address: 10.20.1.2/24
+```
 
-The VM is named `xoa-v1` and marked as project-owned. Setup rejects an existing
-unowned VM with that name. If interrupted between import and ownership marking,
-inspect the imported VM before retrying: this small window is not automatically
-recovered. Changes to configured addressing require the appliance to be halted.
-Imported staging files are retained for inspection. Auto power-on uses the pool
-flag already enabled by the router deployment.
+The `xoa` role imports the official appliance on the template SR, attaches its
+interface to `lan-NAME` and sets its static address, the router LAN address as
+gateway and the first `router_dns_servers` entry through the documented
+`xenstore-data` parameters. Moving the interface or changing the address needs
+a halted appliance: a running one is shut down cleanly, reconfigured and
+started again. See the [official deployment documentation](https://docs.xen-orchestra.com/xoa/).
 
-Setup checks private HTTPS availability from Dom0. That check accepts the
-appliance self-signed certificate and verifies availability only, not TLS
-identity or outbound routing. Open the UI using the displayed SSH tunnel:
+The official `https://xoa.io/xva` endpoint is mutable. The first downloaded
+image is retained in `private/xoa/`, and a local SHA-256 verifies cache and
+transfer integrity; it does not authenticate the image against a publisher
+signature. The VM is named `xoa-v1` and marked as project-owned; an unowned VM
+with that name is rejected. No appliance update or replacement occurs
+automatically.
+
+In `dom0` mode, the play waits until Dom0 reaches XOA over HTTPS, then prints
+an SSH tunnel through Dom0:
 
 ```sh
 ssh -N -L 8443:10.20.1.2:443 root@host01.example.com
 ```
 
-Open `https://localhost:8443`. Verify the appliance certificate through a trusted
-path before entering credentials. The initial web account is `admin@admin.net`
-with password `admin`; create your own administrator and remove the default
-account immediately. Do not expose the tunnel listener or XOA publicly.
-Registration, updates, pool connections and account automation are deferred.
-
-To validate routing, use XOA's Updates view to check access to its update service
-and confirm that the router forwarding/NAT counters increase. A successful UI
-page load alone proves only private reachability. For shell-level DNS/HTTP
-checks, the appliance system account must first be enabled using the official
-procedure; setup does not inject a password or enable SSH login. Record actual
-results and check access again after a host reboot.
+Open `https://localhost:8443`, or `https://10.20.1.2` through the
+[administration VPN](vpn.md). Verify the appliance certificate through a
+trusted path before entering credentials. The initial web account is
+`admin@admin.net` with password `admin`; create your own administrator and
+remove the default account immediately. Then register the pools with
+[xoa.yml](xoa.md).
 
 ## Optional public HTTPS forwarding
 
-Set `https_forward_address` on a host to publish a local application VM:
+In `dom0` mode, set `https_forward` to publish TCP 443 of a VM:
 
 ```yaml
 host01:
-  # Other inventory settings remain unchanged.
-  https_forward_address: 10.20.1.10
+  https_forward: 10.20.1.10
 ```
 
-The destination must be in that host's private /24, with an address from `.2`
-to `.253`, excluding XOA. The router (`.1`) and Dom0 (`.254`) cannot be targets.
-Omit the option or set it to an empty string to disable publication.
-
-Run the usual setup command for the selected host:
+The address must belong to a declared LAN and cannot be the router. Dom0
+redirects incoming public IPv4 TCP 443 to it, and the router lets that traffic
+reach the VM. Replies go back through the router and Dom0, so the VM sees the
+real client address. The public TCP 443 endpoint then serves the application
+instead of Dom0's HTTPS service. Remove the setting and rerun to stop
+publishing. In routed mode, publish through the existing network instead.
 
 ```sh
-ansible-playbook -i private/hosts.yml ansible/playbooks/setup.yml --limit host01 --check --ask-vault-pass
-ansible-playbook -i private/hosts.yml ansible/playbooks/setup.yml --limit host01 --ask-vault-pass
+curl --connect-timeout 5 --max-time 10 \
+  --resolve app.example.com:443:203.0.113.10 https://app.example.com/
 ```
 
-Check mode validates the destination but does not apply or simulate live
-iptables rules. Omit `--ask-vault-pass` if the inventory has no encrypted files.
+Use fresh connections for these checks: existing NAT mappings can remain in
+conntrack until they expire.
 
-Dom0 redirects incoming public IPv4 TCP 443 to the VM's TCP 443 and applies SNAT
-to its own private address, keeping return traffic on Dom0. The VM sees Dom0 as
-the client, not the original Internet address. This does not require a route
-through the router VM. HTTPS is passed through unchanged: certificates, domains,
-reverse proxies and the application itself belong to the destination's owner.
+## Migrate from the single-network layout
 
-The public IPv4 TCP 443 endpoint now serves the target application instead of
-Dom0's HTTPS service. Private host and XOA administration addresses remain
-available. UDP 443, IPv6 publication, other ports, remote-site targets and
-hairpin access from the LAN or VPN are not provided by this option. Existing
-IPv6 policy is unchanged.
+Hosts deployed before this layout run `router-v1` on `private-net`, with Dom0 on
+the LAN as `.254`. There is no in-place migration: remove that layout, then
+deploy `site.yml`. VPN access and the intersite tunnel are down in between.
 
-The startup helper persists the setting through `xcpng-private-net.service`.
-It manages only `XCPNG-HTTPS-DNAT`, `XCPNG-HTTPS-SNAT`, `XCPNG-HTTPS-FWD` and their
-jumps; it preserves other project and foreign rules. Empty owned chains and
-inert jumps remain after disabling. The destination VM must already exist,
-listen on TCP 443, and accept connections from Dom0's private address.
-
-### Verify or disable
-
-1. From an external network, connect to the public address using the domain
-   and certificate served by the target. For example, with your actual values:
+1. Back up the router WireGuard keys of each host to
+   `private/backups/HOST-wg.tar` ([Keys](vpn.md#keys)). `site.yml` restores them,
+   so existing client profiles and the intersite peer keep working.
+2. List the VMs attached to `private-net`. Give the LAN that will host them the
+   same subnet and router address (for example `prod: {address: 10.20.1.1/24}`),
+   so nothing changes inside them. They lose connectivity from step 3 until
+   step 5. A VM that relied on reaching Dom0 on its former `.254` address can no
+   longer do so: Dom0 is not on any LAN anymore.
+3. Remove the former layout from Dom0 on each host:
 
    ```sh
-   curl --connect-timeout 5 --max-time 10 \
-     --resolve app.example.com:443:203.0.113.10 https://app.example.com/
+   ansible-playbook -i private/hosts.yml ansible/playbooks/legacy-cleanup.yml \
+     -e confirm_legacy_cleanup=yes
    ```
 
-2. Check private administration access still works and rerun setup: expect no
-   changes once the setting is applied.
-3. Change the destination and rerun to replace the owned rules. New connections
-   should reach the new VM.
-4. Remove the setting or use `https_forward_address: ""` and rerun to empty the
-   publication rules. This does not modify or stop the application VM.
-5. Validate reboot recovery separately, without rerunning Ansible first.
+   This removes `router-v1` and its disks, `xcpng-private-net.service`,
+   `xcpng-admin-vpn.service`, `xcpng-sites-vpn.service`, their scripts,
+   firewall chains, routes and state files, and Dom0's address on
+   `private-net`. The network itself is kept while VMs use it. The Debian
+   template and XOA are kept (`-e legacy_cleanup_xoa=true` also removes XOA).
+4. Replace the former settings with the new model (`router`, `xoa`,
+   `https_forward`, client `networks`, `site_vpn.networks`), then run
+   `site.yml` on all hosts. It moves XOA to its LAN.
+5. Move the remaining VMs to their LAN, live when XAPI allows it, and destroy
+   `private-net` once only snapshots or templates no longer reference it:
 
-Use fresh connections for these checks: existing NAT mappings can remain in
-conntrack until they expire. This playbook does not flush connection tracking.
-Do not enable publication to XOA as a substitute for private VPN access.
+   ```sh
+   ansible-playbook -i private/hosts.yml ansible/playbooks/legacy-cleanup.yml \
+     -e confirm_legacy_cleanup=yes -e legacy_cleanup_lan=prod
+   ```
+
+   A VM that XAPI refuses to move live is reported: shut it down and rerun.
+   Snapshots keep referencing `private-net`; the network stays, unused, until
+   they are deleted.
+6. Start the VMs that were shut down and check their connectivity.
+7. Re-register the pools in XOA with their new addresses
+   ([xoa.yml](xoa.md#after-migrating-from-the-single-network-layout)), and send
+   the regenerated VPN profiles to their owners when their routes changed.

@@ -7,8 +7,9 @@ tokens, change existing credentials, or deploy applications.
 
 ## Requirements
 
-- Complete [setup](setup.md), then [VPN configuration](vpn.md) when connecting
-  separate sites. XOA must reach each host's private HTTPS endpoint.
+- Deploy the sites with [site.yml](setup.md), including the
+  [intersite tunnel](vpn.md#intersite-tunnel) when XOA manages another site.
+  XOA must reach each host's private HTTPS endpoint.
 - The workstation must reach XOA over HTTPS with a trusted certificate matching
   the URL by default. Use a DNS name or IP covered by that certificate. An optional
   `xoa_api_ca_path` supplies a PEM CA bundle on the workstation.
@@ -17,9 +18,11 @@ tokens, change existing credentials, or deploy applications.
   `/rest/v0/docs/swagger.json` before changing anything; it does not upgrade XOA.
 - Supply an XOA administrator account and, for each missing registration, the
   host account password used by XAPI. SSH key authentication is separate.
-- Use one inventory entry per single-host pool, with `bootstrap_host_address`
-  set to its private address. Registration uses `ansible_user`, defaulting to
-  `root`, as the XAPI username.
+- Use one inventory entry per single-host pool. Each pool is registered with
+  the address XOA reaches it on: the Dom0 transit address (`router.uplink.gateway`)
+  when Dom0 is the router uplink, otherwise `ansible_host`. Set
+  `xoa_pool_address` on a host to override it. Registration uses `ansible_user`,
+  defaulting to `root`, as the XAPI username.
 
 ### Certificates
 
@@ -137,24 +140,31 @@ ansible-playbook -i private/hosts.yml ansible/playbooks/xoa.yml --ask-vault-pass
 ```
 
 Because these vaults belong to the shared inventory, other playbooks such as
-`setup.yml` and `vpn.yml` may also require `--ask-vault-pass` when loading it,
+`site.yml` may also require `--ask-vault-pass` when loading it,
 even if they do not use the XOA credentials. Keep any `--ask-become-pass` needed
 by VPN workstation tasks: it is a separate prompt.
 
-This runs once locally using the `xcpng` group variables and considers every
-host in `xcpng`; do not use a host
+This validates the site model of every host, then runs once locally using the
+`xcpng` group variables and considers every host in `xcpng`; do not use a host
 `--limit`. It does not SSH to the hosts or need local sudo.
 Check mode authenticates, checks API support and reads registrations, then shows
 what would be registered or connected. It does not test new XAPI credentials
 or the future XOA-to-host TLS connection and performs no writes.
 
-Existing registrations are identified using the private endpoint, inventory
+Existing registrations are identified using the registration address, inventory
 name, `ansible_host`, optional `site_vpn.endpoint`, or an inventory-name label.
 Multiple matches, or a match using another endpoint, cause a failure before
 any registrations are changed. Review such entries in XOA and switch them to
 the intended private endpoint manually. The playbook never deletes or silently
 repoints existing entries. Unknown aliases cannot reliably be associated with
 a pool: review existing connections before the first run.
+
+### After migrating from the single-network layout
+
+Pools registered before used the hosts' former `.254` LAN addresses, which no
+longer exist: the playbook reports that the registration uses another endpoint.
+In XOA Settings > Servers, remove those registrations (this does not delete
+their VMs), make sure `xoa_pool_password` is set in each host vault, then rerun.
 
 ## Verify and retry
 

@@ -26,11 +26,10 @@ will configure services after deployment.
 
 ## Getting started
 
-The setup creates the `private-net` internal network and imports an unmodified
-official Debian RAW image as a generic template. It configures private host
-addressing and outbound NAT, then deploys a router VM and verifies its bootstrap
-access. It then configures IPv4 forwarding and guest NAT for the private /24 LAN,
-and deploys official XOA on the host with `xoa_address` configured.
+`site.yml` gives each host a router VM with one interface per LAN. On a fresh
+host, Dom0 is the router's uplink and provides Internet NAT; on an existing
+routed network, the router plugs into that network instead. LANs are isolated
+from each other unless explicitly allowed, and Dom0 is never on a LAN.
 
 ### Requirements
 
@@ -47,53 +46,35 @@ mkdir -p private
 cp ansible/inventory/hosts.example.yml private/hosts.yml
 ```
 
-Replace the example `ansible_host` values with your addresses or SSH aliases.
-The `private/` directory is ignored by Git. Set `template_sr_uuid` to the destination
-Local storage SR UUID on each host. Verify SSH connectivity and host keys before
-running Ansible.
-
-Set `xoa_address` to an unused private address on the single host that will run
-XOA; omit it elsewhere. See the setup documentation for private UI access and
-initial account configuration.
+Replace the example `ansible_host` values with your addresses or SSH aliases,
+set `template_sr_uuid` to the destination Local storage SR UUID on each host,
+and describe each router (uplink and LANs) in its `router` mapping. The
+`private/` directory is ignored by Git. Verify SSH connectivity and host keys
+before running Ansible.
 
 ### Run the setup
 
 Start with one inventory host, such as `host01`:
 
 ```sh
-ansible-playbook -i private/hosts.yml ansible/playbooks/setup.yml --limit host01 --check
-ansible-playbook -i private/hosts.yml ansible/playbooks/setup.yml --limit host01
+ansible-playbook -i private/hosts.yml ansible/playbooks/site.yml --limit host01 --check
+ansible-playbook -i private/hosts.yml ansible/playbooks/site.yml --limit host01
 ```
 
-Check mode queries the host without creating a network. The next command creates
-`private-net` and the Debian template if missing, and prints their UUIDs. Run it again: no changes should
-be reported. Repeat for other inventory hosts after verifying the first result.
+Run it again: no changes should be reported. Repeat for other inventory hosts
+after verifying the first result. See the [setup procedure](docs/setup.md) for
+the inventory model, verification and the migration from the former
+single-network layout.
 
-See the [setup procedure](docs/setup.md) for verification and rollback.
-
-The separate [VPN playbook](docs/vpn.md) gives a list of named clients access to
-the first site, with per-client keys, generated profiles and revocation. It
-configures the VPN infrastructure and optionally this Ubuntu NetworkManager
-workstation; `setup.yml` remains the minimal infrastructure setup entry point.
-Reciprocal `site_vpn` settings optionally connect a pair of sites through their
-existing router VMs, using the same client profiles.
-
-Once the private connections are available, the [XOA configuration playbook](docs/xoa.md)
-registers the inventory pools through their private addresses. It uses manually
-supplied credentials and does not create tokens for application deployments.
-Keep credentials in inventory-relative Ansible Vault files; the
-[XOA procedure](docs/xoa.md#prepare-credentials) explains preparation and use.
-When the shared inventory contains encrypted variables, supply `--ask-vault-pass`
-also when running the setup or VPN playbooks.
-
-The setup optionally [forwards public TCP 443](docs/setup.md#optional-public-https-forwarding)
-to a chosen application VM on the local private network. It is disabled unless
-`https_forward_address` is configured; applications and TLS certificates remain
-the responsibility of the destination's owner.
+The same playbook deploys XOA, an [administration VPN](docs/vpn.md) with
+per-client access to chosen LANs, and an optional intersite tunnel between two
+sites. Once XOA runs, the [XOA configuration playbook](docs/xoa.md) registers
+the pools; keep its credentials in inventory-relative Ansible Vault files, and
+pass `--ask-vault-pass` to every playbook loading that inventory.
 
 ## Project layout
 
-- `ansible/playbooks/`: entry points; `setup.yml` runs the implemented setup steps.
+- `ansible/playbooks/`: entry points; `site.yml` converges the hosts, `xoa.yml` registers pools in XOA, `legacy-cleanup.yml` removes the former layout.
 - `ansible/roles/`: implementation of each setup step.
 - `ansible/inventory/`: generic inventory examples.
 - `docs/`: user documentation.
