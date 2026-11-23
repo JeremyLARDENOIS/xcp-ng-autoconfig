@@ -5,6 +5,10 @@ API. It registers missing pools from the `xcpng` inventory group and connects
 new or disconnected registrations. It does not deploy XOA, create users or
 tokens, change existing credentials, or deploy applications.
 
+It configures the single Xen Orchestra at `xoa_api_url`. With several
+[instances](setup.md#deploy-xen-orchestra), run it once per instance with
+`-e xoa_api_url=https://...` to register the pools in each.
+
 ## Requirements
 
 - Deploy the sites with [site.yml](setup.md), including the

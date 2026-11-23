@@ -1,0 +1,18 @@
+---
+# Each xoa instance runs the official appliance unless its repo or branch is
+# set. These variables override them for one instance: xoa_instance, or the
+# only instance of the host. Inventory or -e values take precedence over the
+# environment variables.
+xoa_instance: "{{ lookup('ansible.builtin.env', 'XOA_INSTANCE') }}"
+xoa_sources_repo: "{{ lookup('ansible.builtin.env', 'XOA_SOURCES_REPO') }}"
+xoa_sources_branch: "{{ lookup('ansible.builtin.env', 'XOA_SOURCES_BRANCH') }}"
+xoa_sources_default_repo: https://github.com/vatesfr/xen-orchestra.git
+xoa_sources_default_branch: master
+# Node.js major version installed from NodeSource.
+xoa_sources_node_major: 24
+# Applied when the VM is created; the build needs about 4 GiB of memory.
+xoa_sources_memory_mib: 4096
+xoa_sources_vcpus: 2
+xoa_sources_disk_gib: 20
+# Created by the debian_template role (network tag).
+xoa_sources_template: debian-13-cloud-20250811-2201-raw-v1

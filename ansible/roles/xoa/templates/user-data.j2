@@ -1,0 +1,75 @@
+#cloud-config
+hostname: {{ xo.vm_name }}
+manage_etc_hosts: true
+ssh_pwauth: false
+disable_root: true
+users:
+  - name: debian
+    groups: [sudo]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ['ALL=(ALL) NOPASSWD:ALL']
+    ssh_authorized_keys:
+      - {{ xoa_public_key | to_json }}
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+package_update: true
+# Dependencies listed by the Xen Orchestra installation from sources.
+packages:
+  - build-essential
+  - ca-certificates
+  - cifs-utils
+  - curl
+  - git
+  - gnupg
+  - libpng-dev
+  - libvhdi-utils
+  - lvm2
+  - nfs-common
+  - ntfs-3g
+  - python3-minimal
+  - redis-server
+  - xenstore-utils
+write_files:
+  - path: /usr/local/sbin/xo-sources-sync
+    permissions: '0755'
+    content: |
+      {{ lookup('ansible.builtin.file', role_path ~ '/files/xo-sources-sync.sh') | indent(6) }}
+  - path: /etc/systemd/system/xo-sources-sync.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Build Xen Orchestra from the sources selected on Dom0
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=true
+      TimeoutStartSec=infinity
+      Environment=HOME=/root
+      ExecStart=/usr/local/sbin/xo-sources-sync
+  - path: /etc/systemd/system/xo-server.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Xen Orchestra server
+      Requires=xo-sources-sync.service redis-server.service
+      After=xo-sources-sync.service redis-server.service
+
+      [Service]
+      WorkingDirectory=/opt/xen-orchestra/current/packages/xo-server
+      Environment=HOME=/root
+      ExecStart=/usr/bin/env yarn start
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, xo-server.service]
+  # The first build takes a while: do not hold cloud-init until it ends.
+  - [systemctl, start, --no-block, xo-server.service]

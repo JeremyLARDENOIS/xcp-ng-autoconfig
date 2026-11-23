@@ -1,0 +1,153 @@
+---
+# Included once per instance built from sources, as xo (see main.yml).
+- name: Resolve the paths of {{ xo.name }}
+  ansible.builtin.set_fact:
+    xoa_source_lan: "{{ site.lans | selectattr('name', 'equalto', xo.lan) | first }}"
+    xoa_sources_work: "{{ playbook_dir }}/../../private/xo-sources/{{ inventory_hostname }}/{{ xo.name }}"
+    xoa_sources_stage: "/var/run/sr-mount/{{ template_sr_uuid }}/.xcpng-autoconfig-xo-sources/{{ xo.name }}"
+
+- name: Validate the sources and their network
+  ansible.builtin.assert:
+    that:
+      - xo.repo is match('^https://[^\\s]+$')
+      - xo.branch is match('^[A-Za-z0-9._][A-Za-z0-9._/-]*$')
+      - xoa_sources_node_major | string is match('^[0-9]+$')
+      - xoa_source_lan.internet
+      - router_ssh_public_key_file | default('') | length > 0
+    fail_msg: >-
+      {{ xo.name }}: the repository must be an HTTPS Git URL and the branch a
+      branch or tag name; the build downloads its dependencies, so its network
+      needs internet access, and router_ssh_public_key_file grants SSH access
+      to the VM.
+
+- name: Read the public SSH key
+  ansible.builtin.set_fact:
+    xoa_public_key: "{{ lookup('file', router_ssh_public_key_file) | trim }}"
+
+- name: Check the local ISO utility
+  ansible.builtin.command:
+    argv: [genisoimage, --version]
+  delegate_to: localhost
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  changed_when: false
+  check_mode: false
+
+- name: Locate the Debian template
+  ansible.builtin.raw: |
+    set -eu
+    template=$(xe template-list name-label={{ xoa_sources_template | quote }} --minimal)
+    case "$template" in ''|*,*) echo 'Expected one Debian template: run site.yml with the network tag first' >&2; exit 1;; esac
+    test "$(xe vm-param-get uuid="$template" param-name=other-config param-key=xcpng-autoconfig-template)" = {{ xoa_sources_template | quote }}
+    printf 'TEMPLATE_UUID=%s\n' "$template"
+  register: xoa_sources_existing
+  changed_when: false
+  check_mode: false
+
+- name: Deploy and start {{ xo.vm_name }}
+  when: not ansible_check_mode
+  block:
+    - name: Create or reuse the VM, its disk and interface
+      ansible.builtin.raw: |
+        set -- {{ template_sr_uuid | quote }} {{ (xoa_sources_existing.stdout_lines | select('match', '^TEMPLATE_UUID=') | first).split('=')[1] | trim | quote }} {{ xo.xcp_label | quote }} {{ xoa_sources_memory_mib | int }} {{ xoa_sources_vcpus | int }} {{ xoa_sources_disk_gib | int }} {{ xo.name | quote }} {{ xo.address | quote }}
+        {{ lookup('file', role_path ~ '/files/prepare-sources.sh') }}
+      register: xoa_sources_prepare
+      changed_when: "'CHANGED' in xoa_sources_prepare.stdout"
+
+    - name: Read the VM identifiers
+      ansible.builtin.set_fact:
+        xoa_sources_uuid: "{{ (xoa_sources_prepare.stdout_lines | select('match', '^VM_UUID=') | first).split('=')[1] | trim }}"
+        xoa_sources_mac: "{{ (xoa_sources_prepare.stdout_lines | select('match', '^VIF_MAC=') | first).split('=')[1] | trim }}"
+
+    - name: Create the private local seed directory
+      ansible.builtin.file:
+        path: "{{ xoa_sources_work }}"
+        state: directory
+        mode: '0700'
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+    - name: Render the cloud-init seed
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "{{ xoa_sources_work }}/{{ item }}"
+        mode: '0600'
+      loop: [user-data, meta-data, network-config]
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      register: xoa_sources_seed_files
+
+    - name: Check the cached seed ISO
+      ansible.builtin.stat:
+        path: "{{ xoa_sources_work }}/seed.iso"
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      register: xoa_sources_seed_iso
+
+    - name: Generate the NoCloud ISO when its inputs change
+      ansible.builtin.command:
+        argv: [genisoimage, -quiet, -output, seed.iso, -volid, cidata, -joliet, -rock, user-data, meta-data, network-config]
+        chdir: "{{ xoa_sources_work }}"
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      when: xoa_sources_seed_files.changed or not xoa_sources_seed_iso.stat.exists
+
+    - name: Record the seed checksum
+      ansible.builtin.shell: sha256sum seed.iso > seed.sha256
+      args:
+        chdir: "{{ xoa_sources_work }}"
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      changed_when: false
+
+    - name: Create the remote seed directory
+      ansible.builtin.raw: "umask 077 && mkdir -p {{ xoa_sources_stage | quote }}"
+      changed_when: false
+
+    - name: Transfer the seed over SSH
+      ansible.builtin.command:
+        argv:
+          - scp
+          - -P
+          - "{{ ansible_port | default(22) | string }}"
+          - "{{ xoa_sources_work }}/seed.iso"
+          - "{{ xoa_sources_work }}/seed.sha256"
+          - "{{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }}:{{ xoa_sources_stage }}/"
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      changed_when: false
+
+    - name: Attach the seed, select the sources and start the VM
+      ansible.builtin.raw: |
+        set -- {{ xoa_sources_uuid | quote }} {{ template_sr_uuid | quote }} {{ xoa_sources_stage | quote }} {{ xo.repo | quote }} {{ xo.branch | quote }} {{ xoa_sources_node_major | string | quote }} {{ xo.name | quote }} {{ (xo.config | b64encode) | quote if xo.config else "''" }}
+        {{ lookup('file', role_path ~ '/files/start-sources.sh') }}
+      register: xoa_sources_start
+      changed_when: "'CHANGED' in xoa_sources_start.stdout"
+
+    # Covers the build: xo-server only starts once it is done.
+    - name: Wait for private HTTPS from the host
+      ansible.builtin.raw: |
+        set -eu
+        attempt=0
+        until curl --silent --insecure --fail --connect-timeout 5 --max-time 10 https://{{ xo.ip }}/ -o /dev/null; do
+          attempt=$((attempt+1))
+          test "$attempt" -lt 720
+          sleep 5
+        done
+      changed_when: false
+      when: site.mode == 'dom0'
+
+    - name: Display the sources and the private access command
+      ansible.builtin.debug:
+        msg: >-
+          {{ xo.name }}: Xen Orchestra from {{ xo.repo }} ({{ xo.branch }}) on {{ xo.ip }}.
+          {{ ('ssh -N -L 8443:' ~ xo.ip ~ ':443 -p ' ~ (ansible_port | default(22)) ~ ' '
+              ~ (ansible_user | default('root')) ~ '@' ~ (ansible_host | default(inventory_hostname))
+              ~ ' — open https://localhost:8443')
+             if site.mode == 'dom0' else 'The build runs in the background after the first boot.' }}

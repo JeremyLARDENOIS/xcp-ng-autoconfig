@@ -1,0 +1,15 @@
+version: 2
+ethernets:
+  lan:
+    match:
+      macaddress: {{ xoa_sources_mac | to_json }}
+    set-name: lan
+    dhcp4: false
+    dhcp6: false
+    accept-ra: false
+    addresses: [{{ xo.address | to_json }}]
+    routes:
+      - to: 0.0.0.0/0
+        via: {{ xo.gateway | to_json }}
+    nameservers:
+      addresses: {{ site.dns | to_json }}

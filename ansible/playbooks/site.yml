@@ -85,14 +85,14 @@
   roles:
     - role: router_network
 
-- name: Deploy XOA on the hosts that declare it
+# Also runs with an empty xoa list, to report VMs no longer declared.
+- name: Deploy the Xen Orchestra instances each host declares
   hosts: xcpng
   gather_facts: false
   any_errors_fatal: true
   tags: [xoa]
   roles:
     - role: xoa
-      when: site.xoa is not none
 
 - name: Install WireGuard tooling on this workstation
   hosts: xcpng

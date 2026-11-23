@@ -1,93 +1,108 @@
 ---
+# One VM per instance, named xo-NAME. VMs of instances removed from the list
+# are reported, never deleted.
 - name: Require the validated site model
   ansible.builtin.assert:
-    that: site.xoa is not none
-    fail_msg: Run the site_model role first and declare xoa on this host.
+    that: site is defined
+    fail_msg: Run the site_model role first.
 
-- name: Locate the existing project appliance
+- name: List the project Xen Orchestra VMs
   ansible.builtin.raw: |
     set -eu
-    vm=$(xe vm-list name-label=xoa-v1 is-a-template=false --minimal)
-    case "$vm" in *,*) echo 'Multiple XOA VMs' >&2; exit 1;; esac
-    if [ -n "$vm" ]; then
-      test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa)" = v1
-    fi
-    printf '%s\n' "$vm"
-  register: xoa_existing
+    for vm in $(xe vm-list is-a-template=false is-control-domain=false --minimal | tr , ' '); do
+      instance=$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa-instance 2>/dev/null || true)
+      legacy=$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa 2>/dev/null || true)
+      if [ -n "$instance" ]; then
+        kind=$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa-kind)
+      elif [ "$legacy" = v1 ]; then
+        kind=legacy
+      else
+        continue
+      fi
+      printf 'VM=%s|%s|%s|%s\n' "$vm" "$(xe vm-param-get uuid="$vm" param-name=name-label)" "$instance" "$kind"
+    done
+  register: xoa_vm_listing
   changed_when: false
   check_mode: false
 
-- name: Deploy the appliance
-  when: not ansible_check_mode
-  block:
-    - name: Download the official appliance to the workstation
-      ansible.builtin.shell: |
-        set -eu
-        umask 077
-        mkdir -p private/xoa
-        cd private/xoa
-        if [ ! -f xoa.xva ]; then
-          curl --fail --location --proto '=https' --proto-redir '=https' https://xoa.io/xva -o xoa.xva.part
-          mv xoa.xva.part xoa.xva
-          sha256sum xoa.xva > xoa.sha256
-          echo CHANGED
-        fi
-        sha256sum --check xoa.sha256
-      args:
-        chdir: "{{ playbook_dir }}/../.."
-      delegate_to: localhost
-      vars:
-        ansible_python_interpreter: "{{ ansible_playbook_python }}"
-      register: xoa_download
-      changed_when: "'CHANGED' in xoa_download.stdout"
-      when: xoa_existing.stdout | trim | length == 0
+- name: Require an instance for the sources override
+  ansible.builtin.assert:
+    that: xoa_instance | default('', true) | length > 0 or site.xoa | length <= 1
+    fail_msg: >-
+      This host runs several xoa instances: set xoa_instance (XOA_INSTANCE) to
+      the one that xoa_sources_repo or xoa_sources_branch applies to.
+  when: (xoa_sources_repo | default('', true) ~ xoa_sources_branch | default('', true)) | length > 0
 
-    - name: Prepare staging on the existing SR
-      ansible.builtin.raw: |
-        set -eu
-        test "$(xe sr-param-get uuid={{ template_sr_uuid | quote }} param-name=type)" = ext
-        mountpoint -q /var/run/sr-mount/{{ template_sr_uuid }}
-        umask 077
-        mkdir -p /var/run/sr-mount/{{ template_sr_uuid }}/.xcpng-autoconfig-xoa
-      changed_when: false
-      when: xoa_existing.stdout | trim | length == 0
+# Each instance gets its effective sources, its VM and, for the first appliance
+# without a VM, the VM of the single-instance layout (xoa-v1) to adopt.
+- name: Plan the instances
+  ansible.builtin.set_fact:
+    xoa_plan: >-
+      {%- set vms = [] -%}
+      {%- for line in xoa_vm_listing.stdout_lines | map('trim') | select('match', '^VM=') -%}
+      {%-   set f = line[3:].split('|') -%}
+      {%-   set _ = vms.append({'uuid': f[0], 'name': f[1], 'instance': f[2], 'kind': f[3]}) -%}
+      {%- endfor -%}
+      {%- set legacy = vms | selectattr('kind', 'equalto', 'legacy') | map(attribute='uuid') | list -%}
+      {%- set target = xoa_instance | default('', true) or (site.xoa[0].name if site.xoa | length == 1 else '') -%}
+      {%- set ns = namespace(adopted='') -%}
+      {%- set plan = [] -%}
+      {%- for x in site.xoa -%}
+      {%-   set repo = (xoa_sources_repo | default('', true) if x.name == target else '') or x.repo -%}
+      {%-   set branch = (xoa_sources_branch | default('', true) if x.name == target else '') or x.branch -%}
+      {%-   set kind = 'sources' if (repo ~ branch) | length > 0 else 'appliance' -%}
+      {%-   set own = vms | selectattr('instance', 'equalto', x.name) | list -%}
+      {%-   set adopt = '' -%}
+      {%-   if kind == 'appliance' and own | length == 0 and legacy | length == 1 and not ns.adopted -%}
+      {%-     set adopt = legacy[0] -%}
+      {%-     set ns.adopted = adopt -%}
+      {%-   endif -%}
+      {%-   set _ = plan.append(x | combine({
+              'kind': kind,
+              'repo': repo or xoa_sources_default_repo if kind == 'sources' else '',
+              'branch': branch or xoa_sources_default_branch if kind == 'sources' else '',
+              'vm_name': 'xo-' ~ x.name,
+              'vms': own,
+              'adopt': adopt})) -%}
+      {%- endfor -%}
+      {{ {'instances': plan,
+          'orphans': vms | rejectattr('instance', 'in', site.xoa | map(attribute='name') | list)
+                         | rejectattr('uuid', 'equalto', ns.adopted) | map(attribute='name') | list} }}
 
-    - name: Transfer the appliance and transit checksum
-      ansible.builtin.command:
-        argv:
-          - scp
-          - -P
-          - "{{ ansible_port | default(22) | string }}"
-          - "{{ playbook_dir }}/../../private/xoa/xoa.xva"
-          - "{{ playbook_dir }}/../../private/xoa/xoa.sha256"
-          - "{{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }}:/var/run/sr-mount/{{ template_sr_uuid }}/.xcpng-autoconfig-xoa/"
-      delegate_to: localhost
-      vars:
-        ansible_python_interpreter: "{{ ansible_playbook_python }}"
-      changed_when: false
-      when: xoa_existing.stdout | trim | length == 0
+- name: Check the existing VMs against the plan
+  ansible.builtin.assert:
+    that:
+      - item.vms | length <= 1
+      - item.vms | length == 0 or item.vms[0].name == item.vm_name
+      - item.vms | length == 0 or item.vms[0].kind == item.kind
+      - item.kind == 'sources' or item.config | length == 0
+    fail_msg: >-
+      {{ 'Only an instance built from sources accepts config. ' if item.kind == 'appliance' and item.config | length > 0 else '' }}
+      {{ item.vms | map(attribute='name') | join(', ') }} must be the only
+      {{ item.kind }} VM named {{ item.vm_name }} for instance {{ item.name }}.
+      Switching between the appliance and sources needs a new VM: remove the
+      existing one, or give the instance another name.
+  loop: "{{ xoa_plan.instances }}"
+  loop_control:
+    label: "{{ item.name }}"
 
-    - name: Import, configure and start the project appliance
-      ansible.builtin.raw: |
-        set -- {{ template_sr_uuid | quote }} {{ site.xoa.address | quote }} {{ site.xoa.netmask | quote }} {{ site.xoa.gateway | quote }} {{ site.dns[0] | quote }} {{ site.xoa.xcp_label | quote }}
-        {{ lookup('file', role_path ~ '/files/deploy-xoa.sh') }}
-      register: xoa_deployment
-      changed_when: "'CHANGED' in xoa_deployment.stdout"
+- name: Report VMs of instances no longer listed
+  ansible.builtin.debug:
+    msg: >-
+      Not managed anymore, left untouched: {{ xoa_plan.orphans | join(', ') }}.
+      Remove them in XOA or with xe once their data is no longer needed.
+  when: xoa_plan.orphans | length > 0
 
-    - name: Wait for private HTTPS from the host
-      ansible.builtin.raw: |
-        set -eu
-        attempt=0
-        until curl --silent --insecure --fail --connect-timeout 5 --max-time 10 https://{{ site.xoa.ip }}/ -o /dev/null; do
-          attempt=$((attempt+1))
-          test "$attempt" -lt 30
-          sleep 5
-        done
-      changed_when: false
-      # Dom0 only reaches the LANs when it is the router uplink.
-      when: site.mode == 'dom0'
+- name: Report an override that matches no instance of this host
+  ansible.builtin.debug:
+    msg: xoa_instance {{ xoa_instance }} is not declared on this host; nothing overridden.
+  when:
+    - xoa_instance | default('', true) | length > 0
+    - xoa_instance not in site.xoa | map(attribute='name')
 
-    - name: Display the private access command
-      ansible.builtin.debug:
-        msg: "ssh -N -L 8443:{{ site.xoa.ip }}:443 -p {{ ansible_port | default(22) }} {{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }} — open https://localhost:8443"
-      when: site.mode == 'dom0'
+- name: Deploy each instance
+  ansible.builtin.include_tasks: "{{ xo.kind }}.yml"
+  loop: "{{ xoa_plan.instances }}"
+  loop_control:
+    loop_var: xo
+    label: "{{ xo.name }} ({{ xo.kind }})"

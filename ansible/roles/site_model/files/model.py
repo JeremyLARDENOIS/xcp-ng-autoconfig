@@ -15,6 +15,7 @@ import re
 import sys
 
 LAN_NAME = re.compile(r'^[a-z][a-z0-9]{0,9}$')
+XOA_NAME = re.compile(r'^[a-z][a-z0-9-]{0,19}$')
 CLIENT_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,30}$')
 WG_KEY = re.compile(r'^[A-Za-z0-9+/]{43}=$')
 SITES_PORT = 51820
@@ -162,31 +163,54 @@ def build(raw):
                 return str(ip), lan
         fail(f'{where} must belong to one of router.networks')
 
-    xoa = None
-    if raw.get('xoa') is not None:
-        check_keys('xoa', raw['xoa'], ['network', 'address'])
-        lan_name = raw['xoa'].get('network')
+    # Xen Orchestra instances: the official appliance, or a build from sources
+    # when repo or branch is set (the xoa role applies the defaults).
+    raw_xoa = raw.get('xoa')
+    if raw_xoa is None:
+        raw_xoa = []
+    if not isinstance(raw_xoa, list):
+        fail('xoa must be a list of instances such as [{name: main, network: prod, address: 10.20.1.2/24}]')
+    xoa = []
+    for index, entry in enumerate(raw_xoa):
+        where = f'xoa[{index}]'
+        check_keys(where, entry, ['name', 'network', 'address', 'repo', 'branch', 'config'])
+        name = entry.get('name')
+        if not isinstance(name, str) or not XOA_NAME.match(name):
+            fail(f'{where}.name must use 1-20 lowercase letters, digits or dashes, starting with a letter')
+        if name in {x['name'] for x in xoa}:
+            fail(f'{where}.name duplicates an earlier instance')
+        where = f'xoa.{name}'
+        for key in ('repo', 'branch', 'config'):
+            if not isinstance(entry.get(key, ''), str):
+                fail(f'{where}.{key} must be a string')
+        lan_name = entry.get('network')
         if lan_name not in lans:
-            fail(f'xoa.network must be one of {", ".join(lans)}')
-        iface = interface('xoa.address', raw['xoa'].get('address'))
+            fail(f'{where}.network must be one of {", ".join(lans)}')
+        iface = interface(f'{where}.address', entry.get('address'))
         lan = lans[lan_name]
         if str(iface.network) != lan['cidr'] or str(iface.ip) == lan['ip']:
-            fail(f'xoa.address must be an unused VM address of {lan["cidr"]} with the same prefix')
-        xoa = {
+            fail(f'{where}.address must be an unused VM address of {lan["cidr"]} with the same prefix')
+        if str(iface.ip) in {x['ip'] for x in xoa}:
+            fail(f'{where}.address is already used by another instance')
+        xoa.append({
+            'name': name,
             'lan': lan_name,
             'xcp_label': lan['xcp_label'],
             'address': str(iface),
             'ip': str(iface.ip),
             'netmask': str(iface.netmask),
             'gateway': lan['ip'],
-        }
+            'repo': entry.get('repo', ''),
+            'branch': entry.get('branch', ''),
+            'config': entry.get('config', ''),
+        })
 
     https = None
     if raw.get('https_forward') not in (None, ''):
         if mode != 'dom0':
             fail('https_forward only applies when Dom0 is the uplink; publish through the existing network instead')
         ip, lan = vm_address('https_forward', raw['https_forward'])
-        if xoa and ip == xoa['ip']:
+        if ip in {x['ip'] for x in xoa}:
             fail('https_forward must not publish XOA')
         https = {'address': ip, 'lan': lan['name']}
 
@@ -406,18 +430,19 @@ def combine(local, peer):
         fw_forward.append(f'iifname "uplink" oifname "lan-{https["lan"]}" ip daddr {https["address"]} tcp dport 443 accept')
         forwards.append(f'tcp:443:{https["address"]}:443')
 
-    xoa = local['xoa']
-    if xoa and dom0:
+    for xoa in local['xoa']:
         lan_if = lans[xoa['lan']]['ifname']
-        fw_forward.append(f'iifname "{lan_if}" oifname "uplink" ip saddr {xoa["ip"]} ip daddr {local["host_ip"]} tcp dport 443 accept')
-        # Dom0 checks XOA and serves as SSH tunnel to its web UI.
-        fw_forward.append(f'iifname "uplink" oifname "{lan_if}" ip saddr {local["host_ip"]} ip daddr {xoa["ip"]} tcp dport 443 accept')
-        host_access.append(f'{xoa["ip"]}/32:tcp:443')
-    if xoa and peer_dom0:
-        fw_forward.append(f'iifname "{lans[xoa["lan"]]["ifname"]}" oifname "wg-sites" ip saddr {xoa["ip"]} ip daddr {peer["host_ip"]} tcp dport 443 accept')
-    if peer and peer['xoa'] and dom0:
-        fw_forward.append(f'iifname "wg-sites" oifname "uplink" ip saddr {peer["xoa"]["ip"]} ip daddr {local["host_ip"]} tcp dport 443 accept')
-        host_access.append(f'{peer["xoa"]["ip"]}/32:tcp:443')
+        if dom0:
+            fw_forward.append(f'iifname "{lan_if}" oifname "uplink" ip saddr {xoa["ip"]} ip daddr {local["host_ip"]} tcp dport 443 accept')
+            # Dom0 checks XOA and serves as SSH tunnel to its web UI.
+            fw_forward.append(f'iifname "uplink" oifname "{lan_if}" ip saddr {local["host_ip"]} ip daddr {xoa["ip"]} tcp dport 443 accept')
+            host_access.append(f'{xoa["ip"]}/32:tcp:443')
+        if peer_dom0:
+            fw_forward.append(f'iifname "{lan_if}" oifname "wg-sites" ip saddr {xoa["ip"]} ip daddr {peer["host_ip"]} tcp dport 443 accept')
+    if peer and dom0:
+        for xoa in peer['xoa']:
+            fw_forward.append(f'iifname "wg-sites" oifname "uplink" ip saddr {xoa["ip"]} ip daddr {local["host_ip"]} tcp dport 443 accept')
+            host_access.append(f'{xoa["ip"]}/32:tcp:443')
 
     if site:
         mine = [lans[n]['cidr'] for n in site['networks']]

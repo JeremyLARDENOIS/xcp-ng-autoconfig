@@ -1,7 +1,8 @@
 # XCP-ng autoconfig
 
 Automation for independent XCP-ng hosts. The initial goal is to create an
-internal network, deploy a router VM, and deploy an XOA appliance.
+internal network, deploy a router VM, and deploy Xen Orchestra (appliances or
+builds from sources).
 
 Technologies:
 

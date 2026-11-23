@@ -1,0 +1,78 @@
+---
+# Included once per appliance instance, as xo (see main.yml).
+- name: Deploy the appliance {{ xo.name }}
+  when: not ansible_check_mode
+  vars:
+    xo_import: "{{ xo.vms | length == 0 and not xo.adopt }}"
+  block:
+    - name: Download the official appliance to the workstation
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        mkdir -p private/xoa
+        cd private/xoa
+        if [ ! -f xoa.xva ]; then
+          curl --fail --location --proto '=https' --proto-redir '=https' https://xoa.io/xva -o xoa.xva.part
+          mv xoa.xva.part xoa.xva
+          sha256sum xoa.xva > xoa.sha256
+          echo CHANGED
+        fi
+        sha256sum --check xoa.sha256
+      args:
+        chdir: "{{ playbook_dir }}/../.."
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      register: xoa_download
+      changed_when: "'CHANGED' in xoa_download.stdout"
+      when: xo_import | bool
+
+    - name: Prepare staging on the existing SR
+      ansible.builtin.raw: |
+        set -eu
+        test "$(xe sr-param-get uuid={{ template_sr_uuid | quote }} param-name=type)" = ext
+        mountpoint -q /var/run/sr-mount/{{ template_sr_uuid }}
+        umask 077
+        mkdir -p /var/run/sr-mount/{{ template_sr_uuid }}/.xcpng-autoconfig-xoa
+      changed_when: false
+      when: xo_import | bool
+
+    - name: Transfer the appliance and transit checksum
+      ansible.builtin.command:
+        argv:
+          - scp
+          - -P
+          - "{{ ansible_port | default(22) | string }}"
+          - "{{ playbook_dir }}/../../private/xoa/xoa.xva"
+          - "{{ playbook_dir }}/../../private/xoa/xoa.sha256"
+          - "{{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }}:/var/run/sr-mount/{{ template_sr_uuid }}/.xcpng-autoconfig-xoa/"
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      changed_when: false
+      when: xo_import | bool
+
+    - name: Import, configure and start the appliance
+      ansible.builtin.raw: |
+        set -- {{ template_sr_uuid | quote }} {{ xo.address | quote }} {{ xo.netmask | quote }} {{ xo.gateway | quote }} {{ site.dns[0] | quote }} {{ xo.xcp_label | quote }} {{ xo.name | quote }} {{ xo.adopt | quote if xo.adopt else "''" }}
+        {{ lookup('file', role_path ~ '/files/deploy-xoa.sh') }}
+      register: xoa_deployment
+      changed_when: "'CHANGED' in xoa_deployment.stdout"
+
+    - name: Wait for private HTTPS from the host
+      ansible.builtin.raw: |
+        set -eu
+        attempt=0
+        until curl --silent --insecure --fail --connect-timeout 5 --max-time 10 https://{{ xo.ip }}/ -o /dev/null; do
+          attempt=$((attempt+1))
+          test "$attempt" -lt 30
+          sleep 5
+        done
+      changed_when: false
+      # Dom0 only reaches the LANs when it is the router uplink.
+      when: site.mode == 'dom0'
+
+    - name: Display the private access command
+      ansible.builtin.debug:
+        msg: "{{ xo.name }}: ssh -N -L 8443:{{ xo.ip }}:443 -p {{ ansible_port | default(22) }} {{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }} — open https://localhost:8443"
+      when: site.mode == 'dom0'

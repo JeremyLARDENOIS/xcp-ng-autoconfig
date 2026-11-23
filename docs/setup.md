@@ -19,7 +19,7 @@ Internet                                       existing XCP-ng network (PIF/VLAN
 Dom0 is never on a LAN: VMs reach it only through the router firewall. LANs
 are isolated from each other unless explicitly allowed.
 
-The same playbook deploys XOA (below), the administration VPN and the
+The same playbook deploys Xen Orchestra (below), the administration VPN and the
 intersite tunnel ([VPN documentation](vpn.md)). Use tags to run a part only:
 `network`, `xoa`, `vpn` or `workstation`.
 
@@ -317,30 +317,48 @@ To test, attach a VM to `lan-prod` with an unused static address, the router
 LAN address as gateway and an external DNS resolver; check an HTTP request to
 `http://deb.debian.org/debian/` and that it cannot reach Dom0's transit address.
 
-## Deploy the official XOA appliance
+## Deploy Xen Orchestra
 
-Declare XOA on the host that runs it, on one of its LANs:
+`xoa` lists the Xen Orchestra instances of a host, each on one of its LANs.
+Leave it empty or out for none. Each instance runs in its own VM `xo-NAME`,
+marked as project-owned:
 
 ```yaml
 host01:
   xoa:
-    network: prod
-    address: 10.20.1.2/24
+    - name: main
+      network: prod
+      address: 10.20.1.2/24
+    - name: feat                 # built from sources
+      network: lab
+      address: 10.20.3.5/24
+      branch: my-feature
 ```
 
-The `xoa` role imports the official appliance on the template SR, attaches its
-interface to `lan-NAME` and sets its static address, the router LAN address as
-gateway and the first `router_dns_servers` entry through the documented
-`xenstore-data` parameters. Moving the interface or changing the address needs
-a halted appliance: a running one is shut down cleanly, reconfigured and
-started again. See the [official deployment documentation](https://docs.xen-orchestra.com/xoa/).
+Names use lowercase letters, digits and dashes; addresses are unique. Removing
+an instance from the list leaves its VM untouched: the play reports it, to be
+removed manually once its data is no longer needed. An instance cannot switch
+between the appliance and sources: remove its VM first, or use another name.
+
+### Official appliance
+
+An instance without `repo` or `branch` imports the official appliance on the
+template SR, attaches its interface to `lan-NAME` and sets its static address,
+the router LAN address as gateway and the first `router_dns_servers` entry
+through the documented `xenstore-data` parameters. Moving the interface or
+changing the address needs a halted appliance: a running one is shut down
+cleanly, reconfigured and started again. See the
+[official deployment documentation](https://docs.xen-orchestra.com/xoa/).
 
 The official `https://xoa.io/xva` endpoint is mutable. The first downloaded
-image is retained in `private/xoa/`, and a local SHA-256 verifies cache and
-transfer integrity; it does not authenticate the image against a publisher
-signature. The VM is named `xoa-v1` and marked as project-owned; an unowned VM
-with that name is rejected. No appliance update or replacement occurs
+image is retained in `private/xoa/` and used for every instance, and a local
+SHA-256 verifies cache and transfer integrity; it does not authenticate the
+image against a publisher signature. No appliance update or replacement occurs
 automatically.
+
+The appliance of the former single-instance layout, `xoa-v1`, is renamed and
+kept as the first appliance instance of the list that has no VM yet, with its
+data.
 
 In `dom0` mode, the play waits until Dom0 reaches XOA over HTTPS, then prints
 an SSH tunnel through Dom0:
@@ -355,6 +373,73 @@ trusted path before entering credentials. The initial web account is
 `admin@admin.net` with password `admin`; create your own administrator and
 remove the default account immediately. Then register the pools with
 [xoa.yml](xoa.md).
+
+### Build from sources
+
+An instance with `repo` or `branch` is built from the Xen Orchestra sources,
+for instance to test a branch or a fork. Either one is enough; the other
+defaults to `https://github.com/vatesfr/xen-orchestra.git` or `master`. The
+repository must be an HTTPS URL; the branch can also be a tag.
+
+For a one-off run, environment variables or `-e` override the sources of one
+instance: the only instance of the host, or the one named by `XOA_INSTANCE`
+(`xoa_instance`), required when a host runs several. Hosts without that
+instance are unaffected.
+
+```sh
+XOA_SOURCES_BRANCH=my-feature \
+  ansible-playbook -i private/hosts.yml ansible/playbooks/site.yml --tags xoa --limit host01
+XOA_INSTANCE=feat XOA_SOURCES_REPO=https://github.com/me/xen-orchestra.git XOA_SOURCES_BRANCH=fix \
+  ansible-playbook -i private/hosts.yml ansible/playbooks/site.yml --tags xoa
+```
+
+| Variable | Environment | Default |
+|---|---|---|
+| `xoa_instance` | `XOA_INSTANCE` | the only instance of the host |
+| `xoa_sources_repo` | `XOA_SOURCES_REPO` | the instance's `repo` |
+| `xoa_sources_branch` | `XOA_SOURCES_BRANCH` | the instance's `branch` |
+| `xoa_sources_node_major` | | `24`, installed from NodeSource |
+| `xoa_sources_memory_mib`, `xoa_sources_vcpus`, `xoa_sources_disk_gib` | | `4096`, `2`, `20`, applied at creation |
+
+The role clones the [Debian template](#debian-template) with a cloud-init seed
+(local files in `private/xo-sources/INVENTORY_HOST/NAME/`) that sets its
+address, the `debian` user with the `router_ssh_public_key_file` key, the
+[documented dependencies](https://docs.xen-orchestra.com/installation#from-the-sources)
+and two services:
+
+- `xo-sources-sync` reads the repository, branch and Node.js version that Dom0
+  publishes in the VM's `xenstore-data`, and builds them in
+  `/opt/xen-orchestra/builds/` when they differ from the current build. It
+  needs Internet access from the instance's LAN. A failed build keeps the
+  previous one;
+- `xo-server` starts after it, as root, on HTTPS port 443 with a self-signed
+  certificate created on first start (`/etc/xo-server/config.toml`).
+
+Changing the repository or branch later shuts the VM down cleanly, updates its
+`xenstore-data` and starts it again: it rebuilds before serving. Its
+configuration (users, servers) is kept in Redis. To build the latest commit of
+the same branch, run `sudo xo-sources-sync --update` in the VM. The first build
+takes several minutes; in `dom0` mode the play waits for HTTPS up to an hour.
+Follow it in the VM with `journalctl -fu xo-sources-sync`.
+
+`config` adds TOML to `/etc/xo-server/config.toml`, after the HTTPS listener
+and web UI mount the role sets; do not redefine `[http.mounts]` there. Like the
+sources, it goes through `xenstore-data`: changing it restarts the VM, without
+rebuilding. Example, for the Kubernetes proxy of the `vmk-master` branch:
+
+```yaml
+    - name: vmk
+      network: prod
+      address: 10.20.1.3/24
+      branch: vmk-master
+      config: |
+        [rest-api]
+        kubernetesProxyUrl = 'http://vmk-engine.example.com:30080'
+```
+
+The seed only applies at first boot: changing the network, address or SSH key
+of an existing instance built from sources fails; remove its VM to redeploy it.
+The initial web account is the same as the appliance's.
 
 ## Optional public HTTPS forwarding
 

@@ -43,9 +43,23 @@ all:
                 internet: false
             allow:
               - {from: prod, to: lab}
+          # Xen Orchestra instances, one VM xo-NAME each; empty or absent: none.
+          # An instance with repo or branch is built from sources instead of
+          # the official appliance (the other defaults to the official
+          # repository or master).
           xoa:
-            network: prod
-            address: 10.20.1.2/24
+            - name: main
+              network: prod
+              address: 10.20.1.2/24
+            # - name: feat
+            #   network: prod
+            #   address: 10.20.1.3/24
+            #   repo: https://github.com/vatesfr/xen-orchestra.git
+            #   branch: my-feature
+            #   # Extra TOML for /etc/xo-server/config.toml (sources only).
+            #   config: |
+            #     [rest-api]
+            #     kubernetesProxyUrl = 'http://vmk-engine.example.com:30080'
           # Optional public TCP 443 -> application VM TCP 443 (Dom0 uplink only).
           # https_forward: 10.20.1.10
           ansible_host: host01.example.com

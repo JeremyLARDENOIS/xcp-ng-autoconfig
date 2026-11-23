@@ -1,23 +1,34 @@
 set -eu
-# Arguments: SR ADDRESS/PREFIX NETMASK GATEWAY DNS NETWORK_LABEL
+# Arguments: SR ADDRESS/PREFIX NETMASK GATEWAY DNS NETWORK_LABEL INSTANCE [ADOPT_UUID]
 sr=$1
 cidr=$2
 netmask=$3
 gateway=$4
 dns=$5
 label=$6
+instance=$7
+adopt=${8:-}
+name="xo-$instance"
 address=${cidr%/*}
-vm=$(xe vm-list name-label=xoa-v1 is-a-template=false --minimal)
-case "$vm" in *,*) echo 'Multiple XOA VMs' >&2; exit 1;; esac
-if [ -z "$vm" ]; then
+vm=$(xe vm-list name-label="$name" is-a-template=false --minimal)
+case "$vm" in *,*) echo "Multiple $name VMs" >&2; exit 1;; esac
+if [ -z "$vm" ] && [ -n "$adopt" ]; then
+    # The appliance of the single-instance layout (xoa-v1) keeps its data.
+    test "$(xe vm-param-get uuid="$adopt" param-name=other-config param-key=xcpng-autoconfig-xoa)" = v1
+    vm=$adopt
+    xe vm-param-set uuid="$vm" name-label="$name" other-config:xcpng-autoconfig-xoa-instance="$instance" other-config:xcpng-autoconfig-xoa-kind=appliance
+    xe vm-param-remove uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa
+    echo CHANGED
+elif [ -z "$vm" ]; then
     stage="/var/run/sr-mount/$sr/.xcpng-autoconfig-xoa"
     cd "$stage"
     sha256sum --check xoa.sha256
     vm=$(xe vm-import filename="$stage/xoa.xva" sr-uuid="$sr")
-    xe vm-param-set uuid="$vm" name-label=xoa-v1 other-config:xcpng-autoconfig-xoa=v1
+    xe vm-param-set uuid="$vm" name-label="$name" other-config:xcpng-autoconfig-xoa-instance="$instance" other-config:xcpng-autoconfig-xoa-kind=appliance
     echo CHANGED
 fi
-test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa)" = v1
+test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa-instance)" = "$instance"
+test "$(xe vm-param-get uuid="$vm" param-name=other-config param-key=xcpng-autoconfig-xoa-kind)" = appliance
 network=$(xe network-list name-label="$label" --minimal)
 case "$network" in ''|*,*) echo "Expected one $label network" >&2; exit 1;; esac
 vif=$(xe vif-list vm-uuid="$vm" --minimal)
@@ -49,6 +60,6 @@ fi
 case "$(xe vm-param-get uuid="$vm" param-name=power-state)" in
     halted) xe vm-start uuid="$vm"; echo CHANGED;;
     running) :;;
-    *) echo 'Unexpected XOA power state' >&2; exit 1;;
+    *) echo "Unexpected $name power state" >&2; exit 1;;
 esac
 printf 'XOA_UUID=%s\n' "$vm"
