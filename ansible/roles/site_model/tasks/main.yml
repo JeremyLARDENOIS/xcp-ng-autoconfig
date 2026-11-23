@@ -22,7 +22,7 @@
   delegate_to: localhost
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
-    _fields: [router, https_forward, xoa, admin_vpn, site_vpn]
+    _fields: [router, https_forward, port_forwards, xoa, admin_vpn, site_vpn]
     _local: >-
       {{ dict(_fields | zip(_fields | map('extract', hostvars[inventory_hostname]) | map('default', none)))
          | combine({'host': inventory_hostname, 'dns': router_dns_servers | default(none)}) }}

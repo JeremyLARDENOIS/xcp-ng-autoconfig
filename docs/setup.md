@@ -144,7 +144,7 @@ its settings in `/etc/xcpng-autoconfig/gateway.conf` and
 - drops everything else arriving on `xcpng-uplink`, so VMs cannot reach Dom0
   services;
 - applies the port forwards: the WireGuard ports of the [VPN](vpn.md) and the
-  optional [public HTTPS forwarding](#optional-public-https-forwarding);
+  optional [public port forwards](#optional-public-port-forwarding);
 - accepts from the router side only the flows the model allows: HTTPS from XOA
   (local or intersite) and SSH/HTTPS from VPN administrators;
 - drops IPv6 forwarding on the transit bridge.
@@ -300,7 +300,7 @@ ICMP redirects, and loads the `inet xcpng_router` nftables table through
   - LANs with `internet: true` may open connections through `uplink`, but never
     to the transit network in `dom0` mode, so Dom0 stays unreachable;
   - `allow` entries open one direction between two LANs;
-  - the optional HTTPS forward is allowed to its target;
+  - the optional port forwards are allowed to their targets;
   - XOA may reach Dom0 HTTPS, and Dom0 may reach XOA HTTPS (health check and
     SSH tunnel);
   - VPN clients and the intersite tunnel get exactly the flows described in the
@@ -441,21 +441,30 @@ The seed only applies at first boot: changing the network, address or SSH key
 of an existing instance built from sources fails; remove its VM to redeploy it.
 The initial web account is the same as the appliance's.
 
-## Optional public HTTPS forwarding
+## Optional public port forwarding
 
-In `dom0` mode, set `https_forward` to publish TCP 443 of a VM:
+In `dom0` mode, `port_forwards` publishes public ports of Dom0 to LAN VMs, and
+`https_forward` is a shorthand for TCP 443:
 
 ```yaml
 host01:
   https_forward: 10.20.1.10
+  port_forwards:
+    - {proto: udp, port: 53, to: 10.20.1.10}
+    - {proto: tcp, port: 53, to: 10.20.1.10}
+    - {proto: tcp, port: 80, to: 10.20.1.10, to_port: 8080}
 ```
 
-The address must belong to a declared LAN and cannot be the router. Dom0
-redirects incoming public IPv4 TCP 443 to it, and the router lets that traffic
-reach the VM. Replies go back through the router and Dom0, so the VM sees the
-real client address. The public TCP 443 endpoint then serves the application
-instead of Dom0's HTTPS service. Remove the setting and rerun to stop
-publishing. In routed mode, publish through the existing network instead.
+`to` must belong to a declared LAN and cannot be the router or an XOA
+instance; `to_port` defaults to `port`. Each protocol and port is forwarded
+once. TCP 22 stays Dom0's SSH access and the WireGuard ports of the host are
+reserved. Dom0 redirects the incoming public IPv4 traffic, and the router lets
+it reach the VM: these are the only paths from the Internet to the LANs, so
+iptables rules added by hand on Dom0 are bypassed. Replies go back through the
+router and Dom0, so the VM sees the real client address. A forwarded TCP 443
+serves the application instead of Dom0's HTTPS service. Remove an entry and
+rerun to stop publishing it. In routed mode, publish through the existing
+network instead.
 
 ```sh
 curl --connect-timeout 5 --max-time 10 \

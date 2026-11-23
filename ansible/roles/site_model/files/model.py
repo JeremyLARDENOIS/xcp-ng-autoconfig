@@ -205,14 +205,37 @@ def build(raw):
             'config': entry.get('config', ''),
         })
 
-    https = None
+    # Public ports of Dom0 redirected to LAN VMs; https_forward is TCP 443.
+    entries = []
     if raw.get('https_forward') not in (None, ''):
+        entries.append(('https_forward', {'proto': 'tcp', 'port': 443, 'to': raw['https_forward']}))
+    raw_forwards = raw.get('port_forwards')
+    if raw_forwards is None:
+        raw_forwards = []
+    if not isinstance(raw_forwards, list):
+        fail('port_forwards must be a list such as [{proto: udp, port: 53, to: 10.20.1.10}]')
+    entries += [(f'port_forwards[{i}]', entry) for i, entry in enumerate(raw_forwards)]
+    forwards = []
+    for where, entry in entries:
         if mode != 'dom0':
-            fail('https_forward only applies when Dom0 is the uplink; publish through the existing network instead')
-        ip, lan = vm_address('https_forward', raw['https_forward'])
+            fail(f'{where} only applies when Dom0 is the uplink; publish through the existing network instead')
+        check_keys(where, entry, ['proto', 'port', 'to', 'to_port'])
+        proto = entry.get('proto')
+        if proto not in ('tcp', 'udp'):
+            fail(f'{where}.proto must be tcp or udp')
+        port = entry.get('port')
+        to_port = entry.get('to_port', port)
+        for key, value in (('port', port), ('to_port', to_port)):
+            if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 65535:
+                fail(f'{where}.{key} must be a port between 1 and 65535')
+        if proto == 'tcp' and port == 22:
+            fail(f'{where}: TCP 22 stays the SSH access to Dom0')
+        if (proto, port) in {(f['proto'], f['port']) for f in forwards}:
+            fail(f'{where}: {proto} {port} is already forwarded')
+        ip, lan = vm_address(f'{where}.to', entry.get('to'))
         if ip in {x['ip'] for x in xoa}:
-            fail('https_forward must not publish XOA')
-        https = {'address': ip, 'lan': lan['name']}
+            fail(f'{where} must not publish XOA')
+        forwards.append({'proto': proto, 'port': port, 'address': ip, 'to_port': to_port, 'lan': lan['name']})
 
     dns = raw.get('dns')
     if not isinstance(dns, list) or not dns:
@@ -299,6 +322,15 @@ def build(raw):
             'networks': sorted(set(exported)),
         }
 
+    reserved = []
+    if admin:
+        reserved.append(('udp', admin['port']))
+    if site:
+        reserved.append(('udp', SITES_PORT))
+    for f in forwards:
+        if (f['proto'], f['port']) in reserved:
+            fail(f'port_forwards: {f["proto"]} {f["port"]} is a WireGuard port of this host')
+
     return {
         'host': host,
         'mode': mode,
@@ -316,7 +348,7 @@ def build(raw):
         'host_ip': str(gateway) if mode == 'dom0' else '',
         'lans': [lans[n] for n in sorted(lans)],
         'allow': [{'from': s, 'to': d} for s, d in flows],
-        'https_forward': https,
+        'port_forwards': forwards,
         'xoa': xoa,
         'admin': admin,
         'site': site,
@@ -425,10 +457,9 @@ def combine(local, peer):
             fw_forward.append(f'iifname "{lan["ifname"]}" oifname "uplink" accept')
     for flow in local['allow']:
         fw_forward.append(f'iifname "lan-{flow["from"]}" oifname "lan-{flow["to"]}" accept')
-    https = local['https_forward']
-    if https:
-        fw_forward.append(f'iifname "uplink" oifname "lan-{https["lan"]}" ip daddr {https["address"]} tcp dport 443 accept')
-        forwards.append(f'tcp:443:{https["address"]}:443')
+    for f in local['port_forwards']:
+        fw_forward.append(f'iifname "uplink" oifname "lan-{f["lan"]}" ip daddr {f["address"]} {f["proto"]} dport {f["to_port"]} accept')
+        forwards.append(f'{f["proto"]}:{f["port"]}:{f["address"]}:{f["to_port"]}')
 
     for xoa in local['xoa']:
         lan_if = lans[xoa['lan']]['ifname']
