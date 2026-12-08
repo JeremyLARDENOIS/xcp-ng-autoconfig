@@ -92,11 +92,16 @@ for source in $NAT_SOURCES; do
     nat="${nat:+$nat$nl}-A XCPNG-GW-NAT -s $source -o $uplink -j MASQUERADE"
 done
 # FORWARDS entries: PROTO:PUBLIC_PORT:DESTINATION:DESTINATION_PORT[:SOURCE]
+# A SOURCE prefixed with ! forwards every address except that one.
 for forward in $FORWARDS; do
     IFS=: read -r proto port destination dport source <<EOF
 $forward
 EOF
-    from=${source:+-s $source/32 }
+    case "$source" in
+        '') from='';;
+        !*) from="! -s ${source#!}/32 ";;
+        *) from="-s $source/32 ";;
+    esac
     dnat="${dnat:+$dnat$nl}-A XCPNG-GW-DNAT ${from}-i $uplink -p $proto -m $proto --dport $port -m addrtype --dst-type LOCAL -j DNAT --to-destination $destination:$dport"
     fwd="${fwd:+$fwd$nl}-A XCPNG-GW-FWD ${from}-d $destination/32 -i $uplink -o $bridge -p $proto -m $proto --dport $dport -m conntrack --ctstate DNAT --ctorigdstport $port -j ACCEPT"
 done

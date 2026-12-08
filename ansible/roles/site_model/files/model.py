@@ -459,7 +459,12 @@ def combine(local, peer):
         fw_forward.append(f'iifname "lan-{flow["from"]}" oifname "lan-{flow["to"]}" accept')
     for f in local['port_forwards']:
         fw_forward.append(f'iifname "uplink" oifname "lan-{f["lan"]}" ip daddr {f["address"]} {f["proto"]} dport {f["to_port"]} accept')
-        forwards.append(f'{f["proto"]}:{f["port"]}:{f["address"]}:{f["to_port"]}')
+        entry = f'{f["proto"]}:{f["port"]}:{f["address"]}:{f["to_port"]}'
+        if dom0 and peer_dom0 and (f['proto'], f['port']) == ('tcp', 443):
+            # The peer Dom0 still reaches XAPI on the public address, which
+            # cross-pool migrations use as the host's management address.
+            entry += f':!{peer["site"]["endpoint"]}'
+        forwards.append(entry)
 
     for xoa in local['xoa']:
         lan_if = lans[xoa['lan']]['ifname']

@@ -467,7 +467,9 @@ reserved. Dom0 redirects the incoming public IPv4 traffic, and the router lets
 it reach the VM: these are the only paths from the Internet to the LANs, so
 iptables rules added by hand on Dom0 are bypassed. Replies go back through the
 router and Dom0, so the VM sees the real client address. A forwarded TCP 443
-serves the application instead of Dom0's HTTPS service. Remove an entry and
+serves the application instead of Dom0's HTTPS service, except for the public
+address of the `site_vpn` peer when it is in `dom0` mode too: that Dom0 still
+reaches XAPI, which cross-pool migrations need. Remove an entry and
 rerun to stop publishing it. In routed mode, publish through the existing
 network instead.
 
