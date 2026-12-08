@@ -175,10 +175,11 @@ When a router is redeployed, its keys can be restored so existing profiles and
 the peer keep working: place a backup at `private/backups/INVENTORY_HOST-wg.tar`
 (`admin.key` and/or `sites.key`) before running the playbook. Missing keys are
 extracted from it; keys already on the router are never overwritten. To make
-the backup from a running router:
+the backup from a running router, over the administration VPN as an
+administrator (Dom0 refuses `ssh -J` to the router):
 
 ```sh
-ssh -J root@HOST debian@ROUTER_UPLINK_ADDRESS \
+ssh debian@ROUTER_ADMIN_VPN_ADDRESS \
   'sudo tar -C /etc/wireguard -cf - admin.key sites.key' > private/backups/HOST-wg.tar
 chmod 600 private/backups/HOST-wg.tar
 ```

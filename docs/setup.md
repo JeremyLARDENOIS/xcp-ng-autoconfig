@@ -259,10 +259,15 @@ everything after bootstrap is configured by Ansible. Unowned VMs named
 `router-v2` are rejected. The pool auto-power-on flag is also enabled; other VMs
 already marked for auto-power-on may therefore start on future host boots.
 
-The next play reaches the router over SSH, through Dom0 as ProxyJump in `dom0`
-mode, or directly (or through `uplink.bastion`) in routed mode. It waits for
-cloud-init and checks DNS and HTTP access to `deb.debian.org`. New guest SSH
-host keys are accepted on first contact; changed host keys are rejected.
+The next play reaches the router over SSH, through Dom0 in `dom0` mode, or
+directly (or through `uplink.bastion` as ProxyJump) in routed mode. XCP-ng 8.3
+restricts Dom0 SSH forwarding to Dom0 itself, so ProxyJump through Dom0 is
+refused: Ansible opens a plain SSH session to Dom0 instead and relays the
+connection with a small Python script
+(`ansible/roles/site_model/files/ssh-relay.py`), leaving the Dom0 SSH hardening
+unchanged. It waits for cloud-init and checks DNS and HTTP access to
+`deb.debian.org`. New guest SSH host keys are accepted on first contact;
+changed host keys are rejected.
 
 ## LAN interfaces
 

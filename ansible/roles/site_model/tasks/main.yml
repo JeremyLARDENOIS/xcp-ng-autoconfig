@@ -43,11 +43,20 @@
 - name: Record how to reach the router guest
   ansible.builtin.set_fact:
     router_ip: "{{ site.router_ip }}"
-    router_bastion: >-
-      {{ (ansible_user | default('root')) ~ '@' ~ (ansible_host | default(inventory_hostname)) ~ ':' ~ (ansible_port | default(22))
-         if site.mode == 'dom0' else site.bastion }}
+    router_dom0: >-
+      {{ {'login': (ansible_user | default('root')) ~ '@' ~ (ansible_host | default(inventory_hostname)),
+          'port': ansible_port | default(22)} if site.mode == 'dom0' else none }}
+    router_bastion: "{{ none if site.mode == 'dom0' else site.bastion }}"
 
+# XCP-ng 8.3 Dom0 sshd only forwards to Dom0 itself (PermitOpen localhost), so
+# ProxyJump through Dom0 is refused: relay with python3 over a plain session.
 - name: Record the router SSH options
+  vars:
+    _relay: >-
+      python3 -c 'import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))'
+      {{ lookup('ansible.builtin.file', 'ssh-relay.py') | b64encode }} %h %p
+    _proxy: >-
+      {{ ('-o ' ~ ('ProxyCommand=ssh -p ' ~ router_dom0.port ~ ' ' ~ (router_dom0.login | quote) ~ ' ' ~ (_relay | quote)) | quote ~ ' ')
+         if router_dom0 else ('-o ProxyJump=' ~ (router_bastion | quote) ~ ' ') if router_bastion else '' }}
   ansible.builtin.set_fact:
-    router_ssh_common_args: >-
-      {{ ('-o ProxyJump=' ~ (router_bastion | quote) ~ ' ') if router_bastion else '' }}-o StrictHostKeyChecking=accept-new
+    router_ssh_common_args: "{{ _proxy }}-o StrictHostKeyChecking=accept-new"
